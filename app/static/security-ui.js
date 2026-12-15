@@ -40,21 +40,32 @@ export function clearProof(ctx) {
     input.value = "";
 }
 
+// The editor element is reused. A response belongs to the original button,
+// even if another dialog has opened in the same session in the meantime.
+export function isCurrentDialog(ctx, button) {
+  return (
+    ctx.generation === ctx.getGeneration() &&
+    ctx.dialog.open &&
+    ctx.dialog.contains(button)
+  );
+}
+
 export async function handleSecurityAction(button, ctx) {
   const action = button.dataset.action;
   if (!actions.has(action)) return false;
   if (!ctx.currentUser) throw new Error(t("Войдите в учётную запись."));
+  const currentSession = () => ctx.generation === ctx.getGeneration();
+  const currentDialog = () => isCurrentDialog(ctx, button);
   await ctx.run(async () => {
     if (action === "preferences-save") {
       const form = document.querySelector("#preferences-form");
       if (!form?.reportValidity()) return;
       const language = new FormData(form).get("language");
-      const generation = ctx.generation;
       const result = await ctx.api("me/preferences", {
         method: "PUT",
         body: JSON.stringify({ language }),
       });
-      if (generation !== ctx.getGeneration()) return;
+      if (!currentSession()) return;
       ctx.currentUser.language = result.language;
       ctx.setLanguage(result.language);
       ctx.render();
@@ -77,6 +88,7 @@ export async function handleSecurityAction(button, ctx) {
         method: "POST",
         body: JSON.stringify(body),
       });
+      if (!currentDialog()) return;
       ctx.dialog.querySelector("#security-enrollment").innerHTML =
         html`<div class="totp-enrollment"><img class="totp-qr" src="${ctx.e(setup.qr_data_url)}" alt="QR-код для приложения-аутентификатора"><label class="field"><span>Ключ для ручного добавления</span><input class="mono" value="${ctx.e(setup.secret)}" readonly></label><label class="field"><span>Код из приложения</span><input name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label><small>Ключ действует 10 минут. 2FA включится только после подтверждения.</small></div>`;
       button.dataset.action = "security-confirm";
@@ -91,17 +103,20 @@ export async function handleSecurityAction(button, ctx) {
         method: "POST",
         body: JSON.stringify(body),
       });
-      clearProof(ctx);
-      ctx.dialogFrame(
-        t("2FA включена"),
-        t(
-          "Сохраните резервные коды. Каждый код можно использовать один раз вместо кода из приложения.",
-        ),
-        html`<div class="recovery-codes"><pre id="security-recovery-codes" tabindex="0">${result.recovery_codes.map(ctx.e).join("\n")}</pre><p>Эти коды показаны один раз. Старые сессии учётной записи завершены.</p></div>`,
-        html`<button data-action="security-download">Скачать коды</button><button class="primary" data-action="close">Коды сохранены</button>`,
-      );
+      if (!currentSession()) return;
+      if (currentDialog()) {
+        clearProof(ctx);
+        ctx.dialogFrame(
+          t("2FA включена"),
+          t(
+            "Сохраните резервные коды. Каждый код можно использовать один раз вместо кода из приложения.",
+          ),
+          html`<div class="recovery-codes"><pre id="security-recovery-codes" tabindex="0">${result.recovery_codes.map(ctx.e).join("\n")}</pre><p>Эти коды показаны один раз. Старые сессии учётной записи завершены.</p></div>`,
+          html`<button data-action="security-download">Скачать коды</button><button class="primary" data-action="close">Коды сохранены</button>`,
+        );
+      }
       await ctx.refreshSecurity();
-      await ctx.refreshCurrentUser();
+      if (currentSession()) await ctx.refreshCurrentUser();
       return;
     }
     if (action === "security-download") {
@@ -139,11 +154,16 @@ export async function handleSecurityAction(button, ctx) {
         method: "POST",
         body: JSON.stringify(body),
       });
-      clearProof(ctx);
-      ctx.dialog.close();
+      if (!currentSession()) return;
+      if (currentDialog()) {
+        clearProof(ctx);
+        ctx.dialog.close();
+      }
       await ctx.refreshSecurity();
+      if (!currentSession()) return;
       await ctx.refreshCurrentUser();
-      ctx.toast(t("2FA отключена для вашей учётной записи"));
+      if (currentSession())
+        ctx.toast(t("2FA отключена для вашей учётной записи"));
       return;
     }
     if (!ctx.canWrite()) throw new Error(t("Нужна группа full."));
@@ -168,9 +188,13 @@ export async function handleSecurityAction(button, ctx) {
         method: "POST",
         body: JSON.stringify(body),
       });
-      clearProof(ctx);
-      ctx.dialog.close();
+      if (!currentSession()) return;
+      if (currentDialog()) {
+        clearProof(ctx);
+        ctx.dialog.close();
+      }
       await ctx.refreshUsers();
+      if (!currentSession()) return;
       ctx.render();
       ctx.toast(t("2FA пользователя сброшена"));
     }

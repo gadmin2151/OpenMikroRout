@@ -1,11 +1,13 @@
 import json
 from collections.abc import Iterator
+from http.cookies import SimpleCookie
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.auth import SESSION_SECONDS
 from app.firewall import DemoDriver
 from app.main import Settings, create_app
 from app.models import Configuration
@@ -105,6 +107,42 @@ def test_linux_requires_auth_cookie_and_logout(tmp_path: Path) -> None:
         assert client.get("/api/state").json()["config"]["rules"] == []
         assert client.post("/api/logout", headers=HEADERS).status_code == 200
         assert client.get("/api/state").status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("scheme", "force_secure", "forwarded_proto", "expected_secure"),
+    [
+        ("http", False, "", False),
+        ("http", False, "https", False),
+        ("http", True, "", True),
+        ("https", False, "http", True),
+    ],
+)
+def test_session_cookie_uses_trusted_scheme_on_login_and_logout(
+    tmp_path: Path,
+    scheme: str,
+    force_secure: bool,
+    forwarded_proto: str,
+    expected_secure: bool,
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        auth_enabled=True,
+        password="test-only-strong-password",
+        secure_cookie=force_secure,
+    )
+    headers = HEADERS | ({"X-Forwarded-Proto": forwarded_proto} if forwarded_proto else {})
+    with TestClient(create_app(settings), base_url=f"{scheme}://testserver") as client:
+        login = client.post("/api/login", headers=headers, json={"password": settings.password})
+        logout = client.post("/api/logout", headers=headers)
+        for response, lifetime in [(login, SESSION_SECONDS), (logout, 0)]:
+            assert response.status_code == 200
+            cookie = SimpleCookie(response.headers["set-cookie"])["nat_session"]
+            assert bool(cookie.value) is (lifetime > 0)
+            assert cookie["max-age"] == str(lifetime)
+            assert cookie["path"] == "/api"
+            assert cookie["httponly"] and cookie["samesite"] == "strict"
+            assert bool(cookie["secure"]) is expected_secure
 
 
 def test_login_rate_limit_and_no_password_echo(tmp_path: Path) -> None:

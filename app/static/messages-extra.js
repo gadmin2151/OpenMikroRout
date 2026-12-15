@@ -1,4 +1,90 @@
 export const messagesExtra = {
+  "Сначала устраните ошибку восстановления конфигурации.": [
+    "Сначала устраните ошибку восстановления конфигурации.",
+    "Resolve the configuration recovery error first.",
+  ],
+  "Проверяем GitHub…": ["Проверяем GitHub…", "Checking GitHub…"],
+  "Проверка не удалась": ["Проверка не удалась", "Check failed"],
+  "Обновление через панель недоступно": [
+    "Обновление через панель недоступно",
+    "Panel updates are unavailable",
+  ],
+  "Срок проверки истёк. Проверьте обновления снова.": [
+    "Срок проверки истёк. Проверьте обновления снова.",
+    "Check expired. Check for updates again.",
+  ],
+  "Проверьте наличие новой версии": [
+    "Проверьте наличие новой версии",
+    "Check for a new version",
+  ],
+  "Доступно обновление": ["Доступно обновление", "Update available"],
+  "Установлена более новая версия": [
+    "Установлена более новая версия",
+    "A newer version is installed",
+  ],
+  "Ход установки": ["Ход установки", "Installation progress"],
+  Установка: ["Установка", "Installing"],
+  "Последняя установка": ["Последняя установка", "Last installation"],
+  "Стабильный канал": ["Стабильный канал", "Stable channel"],
+  "Целевая версия": ["Целевая версия", "Target version"],
+  "Последний выпуск": ["Последний выпуск", "Latest release"],
+  "Что нового": ["Что нового", "Release notes"],
+  "Последняя проверка": ["Последняя проверка", "Last checked"],
+  "Проверить обновления": ["Проверить обновления", "Check for updates"],
+  "Установить и перезапустить сервис": [
+    "Установить и перезапустить сервис",
+    "Install and restart service",
+  ],
+  "Сервис сохранит резервную копию и перезапустится. Если новая версия не запустится, вернётся прежняя. После обновления войдите снова.":
+    [
+      "Сервис сохранит резервную копию и перезапустится. Если новая версия не запустится, вернётся прежняя. После обновления войдите снова.",
+      "The service will create a backup and restart. If startup fails, the previous version will be restored. Sign in again after the update.",
+    ],
+  "OpenMikroRout перезапустится без перезагрузки сервера. Настройки и учётные записи сохранятся. После установки войдите снова.":
+    [
+      "OpenMikroRout перезапустится без перезагрузки сервера. Настройки и учётные записи сохранятся. После установки войдите снова.",
+      "OpenMikroRout will restart without rebooting the server. Settings and accounts will be preserved. Sign in again after installation.",
+    ],
+  "Выпуск изменился. Проверьте обновления снова.": [
+    "Выпуск изменился. Проверьте обновления снова.",
+    "The release changed. Check for updates again.",
+  ],
+  "Обновления доступны после настройки Linux-сервиса.": [
+    "Обновления доступны после настройки Linux-сервиса.",
+    "Set up the Linux service to enable updates.",
+  ],
+  "Механизм обновления не настроен или ключ проверки недоступен.": [
+    "Механизм обновления не настроен или ключ проверки недоступен.",
+    "The updater is not configured or the verification key is unavailable.",
+  ],
+  "Предыдущая версия восстановлена.": [
+    "Предыдущая версия восстановлена.",
+    "The previous version has been restored.",
+  ],
+  "Новая версия не прошла проверку запуска.": [
+    "Новая версия не прошла проверку запуска.",
+    "The new version failed the startup check.",
+  ],
+  "Запрос обновления истёк или был прерван.": [
+    "Запрос обновления истёк или был прерван.",
+    "The update request expired or was interrupted.",
+  ],
+  "Обновление не установлено; работающая версия сохранена.": [
+    "Обновление не установлено; работающая версия сохранена.",
+    "Update failed. The running version was kept.",
+  ],
+  "GitHub is unavailable or the download timed out": [
+    "GitHub недоступен или истекло время загрузки.",
+    "GitHub is unavailable or the download timed out",
+  ],
+  "Check for a newer signed release before updating": [
+    "Проверьте наличие новой подписанной версии перед установкой.",
+    "Check for a newer signed release before updating",
+  ],
+  "Authenticator storage is unavailable": [
+    "Хранилище 2FA недоступно. Обратитесь к администратору.",
+    "Authenticator storage is unavailable. Contact your administrator.",
+  ],
   "Allow приложений выше этого запрета порта": [
     "Allow приложений выше этого запрета порта",
     "Application Allow overrides this port deny",

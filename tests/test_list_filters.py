@@ -184,6 +184,7 @@ def test_shared_browser_backend_query_fixtures() -> None:
     }
     for case in document["cases"]:
         ast = parse_expression(case["expression"], schema)
+        assert parse_expression(ast, schema) == ast, case["name"]
         if "canonical" in case:
             assert (ast.model_dump() if ast is not None else None) == case["canonical"], case[
                 "name"

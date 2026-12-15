@@ -215,6 +215,60 @@ def test_deleting_referenced_managed_interface_is_rejected_before_save(tmp_path:
     assert service.save(clean, 1)["revision"] == 2
 
 
+@pytest.mark.parametrize(
+    ("section", "details", "message"),
+    [
+        ("discovery", {"interfaces": ["lan-test"]}, "neighbor discovery"),
+        ("scanning", {"interfaces": ["lan-test"]}, "scan settings"),
+        ("applications", {"interfaces": ["lan-test"]}, "application monitoring"),
+        (
+            "applications",
+            {
+                "rules": [
+                    {
+                        "name": "demo",
+                        "out_interface": "lan-test",
+                        "application_ids": ["app.demo"],
+                        "enabled": False,
+                    }
+                ]
+            },
+            "application rule demo",
+        ),
+        (
+            "fail2ban",
+            {
+                "profiles": [
+                    {"name": "SSH", "id": "ssh", "service": "ssh", "in_interface": "lan-test"}
+                ]
+            },
+            "Fail2ban profile SSH",
+        ),
+    ],
+)
+def test_removal_checks_all_features_across_saved_revisions(
+    tmp_path: Path, section: str, details: dict[str, object], message: str
+) -> None:
+    service = service_at(tmp_path)
+    original = Configuration.model_validate({"network": {"bridges": [{"name": "lan-test"}]}})
+    service.save(original, 0)
+    service.confirm(service.apply(1)["pending"]["token"])
+    orphan = Configuration.model_validate({section: details})
+    with pytest.raises(Conflict, match=message):
+        service.save(orphan, 1)
+    service.save(Configuration(), 1)
+    with pytest.raises(Conflict, match=message):
+        service.save(orphan, 2)
+    # A draft from an earlier version must also be checked before touching the runtime.
+    service.store.write({"config": orphan.model_dump(mode="json")}, "legacy_draft")
+    with pytest.raises(Conflict, match=message):
+        service.preview()
+    with pytest.raises(Conflict, match=message):
+        service.apply(2)
+    assert service.store.read("pending") is None
+    assert service.store.read("revision") == 2
+
+
 def test_dhcp_on_vlan_requires_its_managed_parent_to_be_enabled() -> None:
     target = demo_config().network.model_dump(mode="json")
     target["bridges"][0]["enabled"] = False

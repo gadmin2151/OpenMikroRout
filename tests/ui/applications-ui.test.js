@@ -446,6 +446,160 @@ test("refresh preserves draft forms, focused table controls, and unchanged respo
   assert.equal(f.settings.fields.source_networks, "UNSAVED");
 });
 
+function focusResults(f, controls, index) {
+  const results = f.nodes["#applications-results"];
+  let markup = results.innerHTML,
+    scroll = { scrollLeft: 152, scrollTop: 23 };
+  globalThis.document.activeElement = controls[index];
+  results.contains = (node) => controls.includes(node);
+  results.querySelector = (selector) =>
+    selector === ".table-scroll" ? scroll : null;
+  results.querySelectorAll = (selector) =>
+    controls.filter(
+      (item) => selector === `[data-action="${item.dataset.action}"]`,
+    );
+  Object.defineProperty(results, "innerHTML", {
+    get: () => markup.replaceAll(" disabled>", ' disabled="">'),
+    set(value) {
+      markup = value;
+      scroll = { scrollLeft: 0, scrollTop: 0 };
+      globalThis.document.activeElement = null;
+      const pages = [
+        ...markup.matchAll(
+          /data-action="apps-page"[^>]*data-offset="(\d+)" (disabled)?>/g,
+        ),
+      ];
+      controls = controls.map(({ dataset }, position) => ({
+        dataset:
+          dataset.action === "apps-page"
+            ? { ...dataset, offset: pages[position][1] }
+            : dataset,
+        disabled: dataset.action === "apps-page" && !!pages[position][2],
+        focus(options) {
+          assert.equal(options.preventScroll, true);
+          globalThis.document.activeElement = this;
+        },
+      }));
+    },
+  });
+  return results;
+}
+
+test("focused sort controls repaint on click and polling without losing table scroll or focus", async () => {
+  const f = fixture(false);
+  await seedStatus(f, "applications_catalog");
+  const sort = action("apps-sort", { kind: "catalog", key: "name" });
+  const results = focusResults(f, [sort], 0);
+  const calls = f.calls.length;
+  await handleApplicationsAction(sort, f.ctx);
+  assert.equal(f.calls.length, calls);
+  assert.match(results.innerHTML, /aria-sort="ascending"/);
+  assert.ok(
+    results.innerHTML.indexOf("Chat calls") <
+      results.innerHTML.indexOf("Chat messages"),
+  );
+  assert.equal(globalThis.document.activeElement.dataset.key, "name");
+  await handleApplicationsAction(globalThis.document.activeElement, f.ctx);
+  assert.match(results.innerHTML, /aria-sort="descending"/);
+  const original = f.ctx.api;
+  f.ctx.api = (path, options) =>
+    path.startsWith("applications/catalog?")
+      ? { items: [leaf("app.new", "New label")], total: 1 }
+      : original(path, options);
+  await refreshApplications(f.ctx, { force: true });
+  assert.match(results.innerHTML, /New label/);
+  assert.match(results.innerHTML, /aria-sort="descending"/);
+  assert.equal(globalThis.document.activeElement.dataset.key, "name");
+  const focused = globalThis.document.activeElement;
+  await refreshApplications(f.ctx, { force: true });
+  assert.equal(
+    globalThis.document.activeElement,
+    focused,
+    "unchanged polling must not move focus",
+  );
+  assert.deepEqual(results.querySelector(".table-scroll"), {
+    scrollLeft: 152,
+    scrollTop: 23,
+  });
+});
+
+test("focused pagination displays the last page and moves focus to the enabled back button", async () => {
+  const f = fixture(false);
+  const original = f.ctx.api;
+  f.ctx.api = (path, options) =>
+    path.startsWith("applications/catalog?")
+      ? {
+          items: [leaf(path.includes("offset=50") ? "app.last" : "app.first")],
+          total: 51,
+        }
+      : original(path, options);
+  await seedStatus(f, "applications_catalog");
+  const buttons = ["0", "50"].map((offset) =>
+    action("apps-page", { kind: "catalog", offset }),
+  );
+  const results = focusResults(f, buttons, 1);
+  await handleApplicationsAction(buttons[1], f.ctx);
+  assert.match(results.innerHTML, /app\.last/);
+  assert.doesNotMatch(results.innerHTML, /app\.first/);
+  assert.equal(globalThis.document.activeElement.dataset.offset, "0");
+});
+
+test("application connections sort by visible localized names and numeric endpoints, including ports", async () => {
+  const f = fixture(false);
+  setLanguage("en");
+  const entries = [
+    { ...leaf("app.a", "First"), name_en: "Zulu" },
+    { ...leaf("app.z", "Last"), name_en: "Alpha" },
+  ];
+  const items = [
+    {
+      application_id: "app.a",
+      source: "10.0.0.2",
+      source_port: 99,
+      destination: "10.0.0.10",
+      destination_port: 1,
+    },
+    {
+      application_id: "app.z",
+      source: "10.0.0.2",
+      source_port: 9,
+      destination: "10.0.0.10",
+      destination_port: 10,
+    },
+    {
+      protocol_name: "Bravo",
+      source: "10.0.0.10",
+      source_port: 1,
+      destination: "10.0.0.2",
+      destination_port: 100,
+    },
+  ];
+  const original = f.ctx.api;
+  f.ctx.api = (path, options) =>
+    path.startsWith("applications/connections?")
+      ? { items, total: items.length }
+      : path.startsWith("applications/catalog?")
+        ? { items: entries, total: entries.length }
+        : original(path, options);
+  await seedStatus(f, "applications_connections");
+  const sort = async (key) => {
+    await handleApplicationsAction(
+      action("apps-sort", { kind: "connections", key }),
+      f.ctx,
+    );
+    return [
+      ...f.nodes["#applications-results"].innerHTML.matchAll(
+        /<tr><td><strong>([^<]+)<\/strong>/g,
+      ),
+    ].map((match) => match[1]);
+  };
+  assert.deepEqual(await sort("application_id"), ["Alpha", "Bravo", "Zulu"]);
+  assert.deepEqual(await sort("source"), ["Alpha", "Zulu", "Bravo"]);
+  assert.deepEqual(await sort("source"), ["Bravo", "Zulu", "Alpha"]);
+  assert.deepEqual(await sort("destination"), ["Bravo", "Zulu", "Alpha"]);
+  assert.deepEqual(await sort("destination"), ["Alpha", "Zulu", "Bravo"]);
+});
+
 test("late responses after logout cannot repopulate catalog or status", async () => {
   const f = fixture();
   f.setView("applications_catalog");

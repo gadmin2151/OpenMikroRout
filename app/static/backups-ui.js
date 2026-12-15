@@ -1,5 +1,10 @@
 import { html, t } from "./i18n.js";
-import { proofForm, proof, clearProof } from "./security-ui.js?v=1";
+import {
+  proofForm,
+  proof,
+  clearProof,
+  isCurrentDialog,
+} from "./security-ui.js?v=1";
 import { assertDraftRevision } from "./draft-guards.js";
 
 let preview = null;
@@ -148,18 +153,22 @@ export async function handleBackupAction(button, ctx) {
         throw new Error(t("Файл превышает допустимый размер."));
       const data =
         kind === "backup" ? await binaryFile(file) : await file.text();
-      if (!current()) return;
+      const stillSelected = () =>
+        current() &&
+        form === document.querySelector("#backup-import-form") &&
+        form.querySelector('[name="file"]').files[0] === file;
+      if (!stillSelected()) return;
       const pass = form.querySelector('[name="archive_password"]');
       if (kind === "backup" && !pass.value)
         throw new Error(t("Введите пароль резервной копии."));
-      const body = { kind, data, revision, archive_password: pass.value };
+      const body = { kind, data, revision };
+      if (kind === "backup") body.archive_password = pass.value;
+      pass.value = "";
       const result = await ctx.api("configuration/inspect", {
         method: "POST",
         body: JSON.stringify(body),
       });
-      if (!current() || form.querySelector('[name="file"]').files[0] !== file)
-        return;
-      pass.value = "";
+      if (!stillSelected()) return;
       preview = { ...result, revision, filename: file.name };
       ctx.render();
       return;
@@ -184,7 +193,7 @@ export async function handleBackupAction(button, ctx) {
         }),
         responseType: "blob",
       });
-      if (!current()) return;
+      if (!isCurrentDialog(ctx, button)) return;
       input.value = repeat.value = "";
       clearProof(ctx);
       ctx.dialog.close();
@@ -203,8 +212,10 @@ export async function handleBackupAction(button, ctx) {
         }),
       });
       if (!current()) return;
-      clearProof(ctx);
-      ctx.dialog.close();
+      if (isCurrentDialog(ctx, button)) {
+        clearProof(ctx);
+        ctx.dialog.close();
+      }
       preview = null;
       ctx.acceptState(result);
       ctx.toast(t("Конфигурация подготовлена. Примените и подтвердите связь."));
@@ -214,11 +225,10 @@ export async function handleBackupAction(button, ctx) {
 }
 
 export function handleBackupInput(event) {
-  if (
-    event.target.name === "file" &&
-    event.target.closest("#backup-import-form")
-  ) {
-    resetBackups();
-    document.querySelector(".backup-preview")?.remove();
-  }
+  if (event.target.name !== "file") return;
+  const form = event.target.closest("#backup-import-form");
+  if (!form) return;
+  form.querySelector('[name="archive_password"]').value = "";
+  resetBackups();
+  document.querySelector(".backup-preview")?.remove();
 }

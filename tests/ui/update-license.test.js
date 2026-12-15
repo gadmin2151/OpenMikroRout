@@ -165,6 +165,21 @@ test("checking GitHub remains available before acceptance and cannot itself acce
   assert.equal(f.value.ndpi_license.accepted, false);
 });
 
+test("a check that finishes after logout cannot restore update data or errors", async () => {
+  for (const fail of [false, true]) {
+    const f = fixture();
+    f.ctx.api = async () => {
+      resetUpdates();
+      f.ctx.getGeneration = () => 2;
+      if (fail) throw new Error("stale check");
+      return f.value;
+    };
+    f.ctx.render = () => assert.fail("render after logout");
+    await handleUpdatesAction(action("updates-check"), f.ctx);
+    assert.doesNotMatch(renderUpdates(f.ctx), /stale check|0\.11\.0/);
+  }
+});
+
 test("license notices, profile and version are escaped; metadata cannot inject an outbound URL", async () => {
   const unsafe = '<img src=x onerror="bad()">';
   const f = fixture({
@@ -196,5 +211,77 @@ test("RU and EN describe the same commercial restriction and CLI-only acceptance
       assert.match(markup, /does not write acceptance to \/etc/);
       assert.doesNotMatch(markup, /Ядро|Отказ отменяет|Принятие условий/);
     }
+  }
+});
+
+test("signed releases display the running version, check date and restart action in both languages", async () => {
+  const { ctx, value } = fixture();
+  value.latest.checked_at = 1735689600;
+  value.current_commit = "e".repeat(40);
+  await refreshUpdates(ctx);
+  const ru = renderUpdates(ctx);
+  assert.match(ru, /Проверить обновления/);
+  assert.match(ru, /Установить и перезапустить сервис/);
+  assert.match(ru, /eeeeeeeeeeee/);
+  assert.match(ru, /releases\/tag\/v0\.11\.0/);
+  setLanguage("en");
+  const en = renderUpdates(ctx);
+  assert.match(en, /Install and restart service/);
+  assert.doesNotMatch(en, /[а-яё]/i);
+  value.latest.available = false;
+  value.latest.version = value.current_version;
+  await refreshUpdates(ctx);
+  assert.match(renderUpdates(ctx), /data-action="updates-open" disabled/);
+  value.latest.expired = true;
+  await refreshUpdates(ctx);
+  assert.match(renderUpdates(ctx), /Check expired/);
+  await assert.rejects(handleUpdatesAction(action("updates-open"), ctx));
+});
+
+test("a changed offer while a confirmation is open cannot reuse that confirmation", async () => {
+  const { ctx, value } = fixture();
+  await refreshUpdates(ctx);
+  await handleUpdatesAction(action("updates-open"), ctx);
+  value.latest.check_id = "d".repeat(32);
+  await refreshUpdates(ctx);
+  await assert.rejects(
+    handleUpdatesAction(action("updates-apply"), ctx),
+    /Выпуск изменился/,
+  );
+});
+
+test("status arriving late cannot overwrite a newer check or enable an old install after failure", async () => {
+  const { ctx, value } = fixture();
+  await refreshUpdates(ctx);
+  let finish;
+  ctx.api = (path) =>
+    path === "updates"
+      ? new Promise((resolve) => {
+          finish = resolve;
+        })
+      : Promise.reject(new Error("Check unavailable"));
+  const pending = refreshUpdates(ctx);
+  await Promise.resolve();
+  await handleUpdatesAction(action("updates-check"), ctx);
+  finish(value);
+  await pending;
+  assert.match(renderUpdates(ctx), /Check unavailable/);
+  assert.doesNotMatch(renderUpdates(ctx), /releases\/tag/);
+  await assert.rejects(handleUpdatesAction(action("updates-open"), ctx));
+  ctx.api = async () => ({ ...value, latest: null });
+  await refreshUpdates(ctx);
+  assert.match(renderUpdates(ctx), /Check unavailable/);
+});
+
+test("router state blocks installation before reading credentials", async () => {
+  for (const reason of ["dirty", "pending", "runtime_error"]) {
+    const { ctx } = fixture();
+    ctx.state[reason] = true;
+    await refreshUpdates(ctx);
+    assert.match(renderUpdates(ctx), /data-action="updates-open" disabled/);
+    await assert.rejects(
+      handleUpdatesAction(action("updates-open"), ctx),
+      /Сначала/,
+    );
   }
 });

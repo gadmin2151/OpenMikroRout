@@ -290,6 +290,10 @@ export function validateQueryExpression(expression, schema) {
                 ),
               ),
             ].join(",");
+        // As on the server, omit implicit host prefixes only if expanding
+        // them would make this applied list too long to validate again.
+        if (value.length > queryLimits.value)
+          value = value.replaceAll("/32", "");
       } else if (field.type === "enum") {
         const options = new Map(
           (field.options || []).map((option) => {

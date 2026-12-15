@@ -231,5 +231,7 @@ def test_history_api_is_authenticated_read_only_and_survives_app_restart(tmp_pat
             headers={"X-NAT-Request": "1"},
             json={"username": "viewer", "password": password},
         )
-        result = client.get("/api/telemetry/history?seconds=3600").json()
-        assert result["available"] and result["points"]
+        restored = client.get("/api/telemetry/history?seconds=3600")
+        assert restored.status_code == 200
+        history = restored.json()
+        assert history["available"] and history["points"]

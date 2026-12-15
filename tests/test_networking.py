@@ -1,4 +1,5 @@
 import copy
+import ipaddress
 import json
 import os
 import platform
@@ -182,6 +183,7 @@ class Kernel:
         self.commands: list[list[str]] = []
         self.fail_route = False
         self.fail_dns_once = False
+        self.promote_secondaries = False
 
     def command(self, args: list[str]) -> str:
         self.commands.append(args)
@@ -241,15 +243,35 @@ class Kernel:
             operation = args[3]
             address = args[4]
             interface = args[args.index("dev") + 1]
+            network = ipaddress.IPv4Interface(address).network
+            peers = [
+                row
+                for row in self.addresses
+                if row["interface"] == interface
+                and ipaddress.IPv4Interface(row["address"]).network == network
+            ]
             if operation == "add":
                 assert "label" in args and args[args.index("label") + 1] == interface + ":o"
-                self.addresses.append({"interface": interface, "address": address, "managed": True})
+                self.addresses.append(
+                    {
+                        "interface": interface,
+                        "address": address,
+                        "managed": True,
+                        "secondary": bool(peers),
+                    }
+                )
             else:
-                self.addresses = [
-                    row
-                    for row in self.addresses
-                    if (row["interface"], row["address"]) != (interface, address)
-                ]
+                deleted = next(row for row in peers if row["address"] == address)
+                assert deleted["managed"]
+                removed = [deleted]
+                if not deleted.get("secondary"):
+                    if self.promote_secondaries:
+                        siblings = [row for row in peers if row != deleted]
+                        if siblings:
+                            siblings[0]["secondary"] = False
+                    else:
+                        removed = peers
+                self.addresses = [row for row in self.addresses if row not in removed]
             return ""
         if "route" in args:
             if self.fail_route:
@@ -259,7 +281,16 @@ class Kernel:
             destination = args[4]
             assert args[args.index("proto") + 1] == "196"
             gateway = args[args.index("via") + 1] if "via" in args else ""
-            interface = args[args.index("dev") + 1] if "dev" in args else ""
+            # ip route show reports the resolved device for a gateway-only route.
+            if "dev" in args:
+                interface = args[args.index("dev") + 1]
+            else:
+                next_hop = ipaddress.IPv4Address(gateway)
+                interface = next(
+                    row["interface"]
+                    for row in self.addresses
+                    if next_hop in ipaddress.IPv4Interface(row["address"]).network
+                )
             metric = int(args[args.index("metric") + 1])
             if operation == "add":
                 self.routes.append(
@@ -519,10 +550,136 @@ def test_primary_address_removal_refuses_to_remove_foreign_secondaries(
     kernel.addresses.append(
         {"interface": "eth1", "address": "192.168.10.2/24", "managed": False, "secondary": True}
     )
+    kernel.commands.clear()
+    with pytest.raises(NetworkError, match="foreign addresses share"):
+        driver.check(router(), NetworkConfiguration())
     with pytest.raises(NetworkError, match="foreign addresses share"):
         driver.rollback(before)
+    assert not any("add" in args or "del" in args for args in kernel.commands)
     assert any(item["address"] == "192.168.10.2/24" for item in kernel.addresses)
     assert any(item["address"] == "192.168.10.1/24" for item in kernel.addresses)
+
+
+@pytest.mark.parametrize(
+    ("retain_secondary", "promote"), [(True, False), (True, True), (False, False)]
+)
+def test_removing_primary_reconciles_surviving_addresses_and_restores_original_primary(
+    kernel_driver: tuple[Kernel, LinuxNetworkDriver], retain_secondary: bool, promote: bool
+) -> None:
+    kernel, driver = kernel_driver
+    kernel.promote_secondaries = promote
+    previous = NetworkConfiguration.model_validate(
+        {
+            "addresses": [
+                {"interface": "eth1", "address": "192.168.10.1/24"},
+                {"interface": "eth1", "address": "192.168.10.2/24"},
+            ],
+        }
+    )
+    target = NetworkConfiguration(addresses=previous.addresses[1:] if retain_secondary else [])
+    driver.apply(NetworkConfiguration(), previous)
+    before = driver.snapshot(previous)
+    kernel.commands.clear()
+    driver.apply(previous, target)
+    assert [item["address"] for item in kernel.addresses if item["managed"]] == [
+        item.address for item in target.addresses
+    ]
+    if promote:
+        assert not any("add" in args for args in kernel.commands)
+    driver.rollback(before)
+    assert driver.snapshot(previous)["addresses"] == before["addresses"]
+    assert kernel.addresses[0]["address"] == "203.0.113.10/24"
+
+
+def test_address_change_reinstalls_a_route_lost_during_removal(
+    kernel_driver: tuple[Kernel, LinuxNetworkDriver],
+) -> None:
+    kernel, driver = kernel_driver
+    previous = NetworkConfiguration.model_validate(
+        {
+            "addresses": [{"interface": "eth1", "address": "192.168.10.1/24"}],
+            "routes": [{"gateway": "192.168.10.254", "interface": "eth1"}],
+        }
+    )
+    target = previous.model_copy(deep=True)
+    target.addresses[0].address = "192.168.10.2/24"
+    driver.apply(NetworkConfiguration(), previous)
+    before = driver.snapshot(previous)
+
+    def lose_route(args: list[str]) -> str:
+        result = kernel.command(args)
+        if args[2:4] == ["address", "del"]:
+            kernel.routes = [row for row in kernel.routes if not row["managed"]]
+        return result
+
+    with patch("app.networking.run_command", side_effect=lose_route):
+        driver.apply(previous, target)
+        assert driver.snapshot(target)["routes"] == before["routes"]
+        driver.rollback(before)
+        assert driver.snapshot(previous)["routes"] == before["routes"]
+
+
+def test_moving_gateway_subnet_re_resolves_only_affected_automatic_routes(
+    kernel_driver: tuple[Kernel, LinuxNetworkDriver],
+) -> None:
+    kernel, driver = kernel_driver
+    previous = NetworkConfiguration.model_validate(
+        {
+            "addresses": [
+                {"interface": "eth1", "address": "192.0.2.20/24"},
+                {"interface": "eth1", "address": "198.18.1.4/24"},
+            ],
+            "routes": [
+                {"gateway": "192.0.2.1"},
+                {"gateway": "198.18.1.1", "metric": 200},
+            ],
+        }
+    )
+    driver.apply(NetworkConfiguration(), previous)
+    before = driver.snapshot(previous)
+    target = previous.model_copy(deep=True)
+    target.addresses[0].interface = "eth2"
+    kernel.commands.clear()
+    driver.apply(previous, target)
+    assert {row["gateway"]: row["interface"] for row in driver.snapshot(target)["routes"]} == {
+        "192.0.2.1": "eth2",
+        "198.18.1.1": "eth1",
+    }
+    for commands in (kernel.commands, driver.preview(previous, target)["commands"]):
+        assert [(args[3], args[args.index("via") + 1]) for args in commands if "via" in args] == [
+            ("del", "192.0.2.1"),
+            ("add", "192.0.2.1"),
+        ]
+    driver.rollback(before)
+    assert {row["gateway"]: row["interface"] for row in driver.snapshot(previous)["routes"]} == {
+        "192.0.2.1": "eth1",
+        "198.18.1.1": "eth1",
+    }
+
+
+def test_reapplying_gateway_only_route_keeps_inferred_device_but_honors_explicit_change(
+    kernel_driver: tuple[Kernel, LinuxNetworkDriver],
+) -> None:
+    kernel, driver = kernel_driver
+    target = NetworkConfiguration.model_validate({"routes": [{"gateway": "203.0.113.1"}]})
+    driver.apply(NetworkConfiguration(), target)
+    before = driver.snapshot(target)
+    assert before["routes"][0]["interface"] == "eth0"
+    kernel.commands.clear()
+    assert driver.preview(target, target)["commands"] == []
+    driver.apply(target, target)
+    assert not any("add" in args or "del" in args for args in kernel.commands)
+    pinned = NetworkConfiguration.model_validate(
+        {"routes": [{"gateway": "203.0.113.1", "interface": "eth1"}]}
+    )
+    driver.apply(target, pinned)
+    assert driver.snapshot(pinned)["routes"][0]["interface"] == "eth1"
+    driver.apply(pinned, target)
+    assert driver.snapshot(target)["routes"] == before["routes"]
+    driver.apply(target, pinned)
+    driver.rollback(before)
+    assert driver.snapshot(target)["routes"] == before["routes"]
+    assert kernel.routes[0]["managed"] is False
 
 
 @pytest.mark.parametrize("resource", ["address", "route"])

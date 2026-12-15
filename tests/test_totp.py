@@ -165,11 +165,45 @@ def test_confirmation_code_attempts_are_bounded_and_setup_expires(tmp_path: Path
     assert error.value.status == 409
 
 
+@pytest.mark.parametrize("pending", [True, False], ids=["confirm", "login"])
+def test_unavailable_totp_storage_preserves_factor_and_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pending: bool
+) -> None:
+    app = create_app(Settings(data_dir=tmp_path, auth_enabled=True, password=PASSWORD))
+    auth: AuthService = app.state.auth
+    auth.clock = lambda: 1_700_000_010.0
+    with TestClient(app) as client:
+        if pending:
+            login = client.post("/api/login", headers=HEADERS, json={"password": PASSWORD})
+            assert login.status_code == 200
+            setup = client.post("/api/me/totp/setup", headers=HEADERS, json={"password": PASSWORD})
+            code = code_at(setup.json()["secret"], int(auth.clock() // 30))
+            path = "/api/me/totp/confirm"
+        else:
+            _, recovery = enroll(auth)
+            code = recovery[0]
+            path = "/api/login"
+        body = {"password": PASSWORD, "code": code}
+        sessions = dict(auth.sessions)
+        account = auth.require_store().by_name("admin")
+        with monkeypatch.context() as patch:
+            patch.setattr(auth, "vault", TotpVault(tmp_path / "unrelated.key"))
+            failed = client.post(path, headers=HEADERS, json=body)
+        assert failed.status_code == 503
+        assert failed.json() == {"detail": "Authenticator storage is unavailable"}
+        assert failed.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in failed.headers
+        assert auth.sessions == sessions
+        assert auth.require_store().by_name("admin") == account
+        assert client.post(path, headers=HEADERS, json=body).status_code == 200
+        assert client.get("/api/me/totp").json()["enabled"]
+
+
 def test_read_user_can_enroll_self_but_cannot_reset_or_write_config(tmp_path: Path) -> None:
     settings = Settings(
         data_dir=tmp_path, auth_enabled=True, password=PASSWORD, read_password=PASSWORD
     )
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_app(settings), base_url="https://testserver") as client:
         assert (
             client.post(
                 "/api/login", headers=HEADERS, json={"username": "viewer", "password": PASSWORD}
@@ -195,6 +229,7 @@ def test_read_user_can_enroll_self_but_cannot_reset_or_write_config(tmp_path: Pa
             "/api/me/totp/confirm", headers=HEADERS, json={"password": PASSWORD, "code": code}
         )
         assert confirmed.status_code == 200 and len(confirmed.json()["recovery_codes"]) == 8
+        assert "Secure" in confirmed.headers["set-cookie"]
         assert client.get("/api/me/totp").json()["enabled"]
         assert client.get("/api/session").json()["user"]["totp_enabled"]
         assert setup["secret"] not in client.get("/api/state").text
@@ -203,6 +238,7 @@ def test_read_user_can_enroll_self_but_cannot_reset_or_write_config(tmp_path: Pa
             "/api/me/totp/disable", headers=HEADERS, json={"password": PASSWORD, "code": recovery}
         )
         assert disabled.status_code == 200
+        assert "Secure" in disabled.headers["set-cookie"]
         assert not client.get("/api/me/totp").json()["enabled"]
 
 

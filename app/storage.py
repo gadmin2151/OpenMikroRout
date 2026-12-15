@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ class Store:
     def __init__(self, path: Path, initial: Configuration) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -49,14 +50,21 @@ class Store:
         return db
 
     def read(self, key: str) -> Any:
-        with self.connect() as db:
-            row = db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
-            if row is None:
-                raise KeyError(key)
-            return json.loads(row[0])
+        return self.read_many(key)[key]
+
+    def read_many(self, *keys: str) -> dict[str, Any]:
+        """Read related fields from one SQLite snapshot without holding a cursor during decoding."""
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        with closing(self.connect()) as db:
+            rows = dict(
+                db.execute(f"SELECT key, value FROM state WHERE key IN ({placeholders})", keys)
+            )
+        return {key: json.loads(rows[key]) for key in keys}
 
     def write(self, values: dict[str, Any], event: str, detail: str = "") -> None:
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.executemany(
                 "UPDATE state SET value = ? WHERE key = ?",
                 [(json.dumps(value), key) for key, value in values.items()],
@@ -71,7 +79,7 @@ class Store:
             )
 
     def audit(self) -> list[dict[str, Any]]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             return [
                 dict(row)
                 for row in db.execute(

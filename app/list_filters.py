@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from app.models import port_spec
 
 MAX_EXPRESSION_BYTES = 4096
+MAX_VALUE_LENGTH = 128
 MAX_CONDITIONS = 16
 MAX_NODES = 31
 MAX_DEPTH = 4
@@ -59,7 +60,7 @@ class Condition(BaseModel):
     kind: Literal["condition"]
     field: str = Field(min_length=1, max_length=40, pattern=r"^[a-z][a-z0-9_]*$")
     op: Operator
-    value: str = Field(default="", max_length=128)
+    value: str = Field(default="", max_length=MAX_VALUE_LENGTH)
 
 
 class Group(BaseModel):
@@ -166,6 +167,10 @@ def _normalize(condition: Condition, spec: FieldSpec) -> Condition:
                     for part in value.split(",")
                 )
             )
+            # Keep the existing CIDR form when it fits. A bare IPv4 host is
+            # equivalent to /32 and keeps long lists valid on the next parse.
+            if len(value) > MAX_VALUE_LENGTH:
+                value = value.replace("/32", "")
     elif spec.kind == "ports":
         intervals = port_intervals(value)
         if condition.op in ("gt", "gte", "lt", "lte") and (

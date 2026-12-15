@@ -23,6 +23,11 @@ if not re.fullmatch(r"[a-f0-9]{40}", args.source_commit):
     raise SystemExit("An exact committed OpenMikroRout source revision is required")
 if args.output.exists():
     raise SystemExit("Output must be a new directory")
+# The installer accepts only linux-amd64. Never label a local ARM test build as such.
+with args.binary.open("rb") as executable:
+    header = executable.read(20)
+if not header.startswith(b"\x7fELF\x02\x01") or header[18:20] != b"\x3e\x00":
+    raise SystemExit("The native release bundle requires a Linux amd64 executable")
 args.output.mkdir(parents=True)
 for name in ("bin", "lib", "licenses"):
     (args.output / name).mkdir()

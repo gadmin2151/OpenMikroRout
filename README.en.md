@@ -142,7 +142,8 @@ are configured during installation.
 - **Encrypted backups** use a separate archive password and contain confirmed configuration,
   users, active 2FA and WireGuard keys. Restores can preserve existing users.
 - **Updates** verify an Ed25519-signed manifest and the archive's SHA-256 hash.
-  Native updates retain previous code and data for rollback.
+  Open **System → Updates**, click **Check for updates**, then **Install and restart service**.
+  The updater retains the previous code and data for rollback.
 
 ## Technical foundation
 

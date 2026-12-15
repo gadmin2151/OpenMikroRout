@@ -48,6 +48,7 @@ test.afterEach(() => {
 for (const example of fixture.cases)
   test(`shared Python/JS predicate fixture: ${example.name}`, () => {
     const ast = validateQueryExpression(example.expression, schema);
+    assert.deepEqual(validateQueryExpression(ast, schema), ast);
     if (example.canonical) assert.deepEqual(ast, example.canonical);
     const predicate = compileQueryExpression(example.expression, schema);
     for (const item of example.rows)

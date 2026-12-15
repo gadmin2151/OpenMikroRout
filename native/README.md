@@ -60,6 +60,9 @@ stage for compilation; `verification` adds the Python backend and verification
 dependencies. The `companion` stage assembles
 `/output/app/native/{bin,lib,licenses,manifest.json}` with regular files only.
 Pass the exact committed OpenMikroRout source revision as `OMR_SOURCE_COMMIT`.
+For release bundles, build with `--platform linux/amd64`. The packager checks
+the executable architecture before creating the output directory. On ARM64,
+use the `engine` stage and `make check` for local classifier tests.
 The runtime loader uses a relative private library path. The stock signed updater
 checks the bundle manifest and all files before installation.
 

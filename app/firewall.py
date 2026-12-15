@@ -147,16 +147,18 @@ class FirewallService:
     def panel_domains(self) -> set[str]:
         """A saved draft grants no access until the timed application starts."""
         with self.lock:
-            domains = {self.store.read("applied").get("web_domain", "")}
-            pending = self.store.read("pending")
+            values = self.store.read_many("applied", "pending")
+            domains = {values["applied"].get("web_domain", "")}
+            pending = values["pending"]
             if pending and not pending.get("error") and time.time() < pending["deadline"]:
                 domains.add(pending["config"].get("web_domain", ""))
             return domains - {""}
 
     def check_revision(self, revision: int) -> None:
-        if revision != self.store.read("revision"):
+        values = self.store.read_many("revision", "pending")
+        if revision != values["revision"]:
             raise Conflict("Configuration changed in another session. Refresh before trying again.")
-        if self.store.read("pending"):
+        if values["pending"]:
             raise Conflict("Confirm or roll back the pending application first")
 
     def save(
@@ -170,10 +172,11 @@ class FirewallService:
                 )
             if self.config_validator:
                 self.config_validator(config)
-            try:
-                validate_link_removals(self.config(), config)
-            except ValueError as exc:
-                raise Conflict(str(exc)) from exc
+            self._validate_transition(self.config(), config)
+            # An earlier draft revision may already have removed a live link.
+            self._validate_transition(
+                Configuration.model_validate(self.store.read("applied")), config
+            )
             self.store.write(
                 {
                     "config": config.model_dump(mode="json"),
@@ -204,6 +207,7 @@ class FirewallService:
         with self.lock:
             target = self.config()
             previous = Configuration.model_validate(self.store.read("applied"))
+            self._validate_transition(previous, target)
             if self.runtime:
                 self.runtime.prepare(target, create=allow_prepare)
             payload = patch(self.driver.snapshot(), target)
@@ -213,6 +217,13 @@ class FirewallService:
                 self.runtime.check(previous, target, allow_prepare=allow_prepare)
                 router = self.runtime.preview(previous, target)
             return {"script": payload, "valid": True, "router": router}
+
+    @staticmethod
+    def _validate_transition(previous: Configuration, target: Configuration) -> None:
+        try:
+            validate_link_removals(previous, target)
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
 
     def apply(self, revision: int) -> dict[str, Any]:
         with self.lock:
@@ -224,6 +235,7 @@ class FirewallService:
     ) -> dict[str, Any]:
         with self.lock:
             previous = Configuration.model_validate(self.store.read("applied"))
+            self._validate_transition(previous, config)
             if self.runtime:
                 self.runtime.prepare(config)
             snapshot = self.driver.snapshot()
@@ -368,15 +380,19 @@ class FirewallService:
 
     def state(self) -> dict[str, Any]:
         with self.lock:
-            config = self.store.read("config")
-            applied = self.store.read("applied")
-            pending = self.store.read("pending")
+            values = self.store.read_many(
+                "config", "applied", "pending", "revision", "restore_plan", "runtime_error"
+            )
+            config = values["config"]
+            applied = values["applied"]
+            pending = values["pending"]
+            plan = values["restore_plan"]
             typed_config = Configuration.model_validate(config)
             typed_applied = Configuration.model_validate(applied)
             return {
                 "config": config,
-                "revision": self.store.read("revision"),
-                "dirty": config != applied or bool(self.store.read("restore_plan")),
+                "revision": values["revision"],
+                "dirty": config != applied or bool(plan),
                 "security_dirty": any(
                     config.get(key) != applied.get(key)
                     for key in (
@@ -401,8 +417,8 @@ class FirewallService:
                 or application_security_scope(typed_config)
                 != application_security_scope(typed_applied)
                 or managed_profiles(typed_config) != managed_profiles(typed_applied),
-                "runtime_error": self.store.read("runtime_error"),
-                "restore_accounts": bool((self.store.read("restore_plan") or {}).get("accounts")),
+                "runtime_error": values["runtime_error"],
+                "restore_accounts": bool((plan or {}).get("accounts")),
                 "pending": {key: pending[key] for key in ("deadline", "token", "error")}
                 if pending
                 else None,

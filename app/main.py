@@ -25,6 +25,7 @@ from app.application_api import application_router
 from app.application_catalog import ApplicationCatalog
 from app.application_runtime import ApplicationRuntime
 from app.auth import (
+    SESSION_SECONDS,
     AuthError,
     AuthService,
     AuthStore,
@@ -582,14 +583,17 @@ def create_app(
     def session(request: Request) -> SessionResponse:
         return SessionResponse(auth_enabled=auth.enabled, user=request.state.current_user)
 
-    def session_cookie(response: Response, token: str) -> None:
+    def session_cookie(request: Request, response: Response, token: str | None) -> None:
+        # Trust the ASGI scheme, never forwarded headers supplied directly by clients.
+        # Logout expires the cookie with the same attributes used for login and rotation.
         response.set_cookie(
             "nat_session",
-            token,
+            token or "",
             httponly=True,
             samesite="strict",
-            secure=settings.secure_cookie,
-            max_age=28_800,
+            secure=settings.secure_cookie or request.url.scheme == "https",
+            max_age=SESSION_SECONDS if token is not None else 0,
+            expires=None if token is not None else 0,
             path="/api",
         )
 
@@ -661,7 +665,7 @@ def create_app(
             client_address(request),
             token=request.cookies.get("nat_session", ""),
         )
-        session_cookie(response, token)
+        session_cookie(request, response, token)
         store.write({}, "totp_enabled", actor.username)
         return result
 
@@ -674,7 +678,7 @@ def create_app(
             client_address(request),
             token=request.cookies.get("nat_session", ""),
         )
-        session_cookie(response, token)
+        session_cookie(request, response, token)
         store.write({}, "totp_disabled", actor.username)
         return TotpStatus(enabled=False, recovery_codes_remaining=0)
 
@@ -709,13 +713,13 @@ def create_app(
                 )
             raise
         if token is not None:
-            session_cookie(response, token)
+            session_cookie(request, response, token)
         return LoginResponse(auth_enabled=auth.enabled, user=user)
 
     @app.post("/api/logout")
     def logout(request: Request, response: Response) -> dict[str, bool]:
         auth.logout(request.cookies.get("nat_session", ""))
-        response.delete_cookie("nat_session", path="/api")
+        session_cookie(request, response, None)
         return {"ok": True}
 
     @app.get("/api/users", dependencies=[Depends(full_access)])
@@ -753,8 +757,12 @@ def create_app(
 
     @app.get("/api/state", dependencies=[Depends(authenticated)])
     def state(request: Request) -> dict[str, Any]:
+        current = service.state()
+        user = request.state.current_user
+        if user is not None and user.role == "read" and current["pending"]:
+            current["pending"].pop("token", None)
         return {
-            **service.state(),
+            **current,
             "mode": settings.mode,
             "hostname": socket.gethostname(),
             "platform": platform.system(),
@@ -762,7 +770,7 @@ def create_app(
             "application": "OpenMikroRout",
             "version": VERSION,
             "auth_enabled": auth.enabled,
-            "current_user": request.state.current_user,
+            "current_user": user,
         }
 
     @app.put("/api/config", dependencies=[Depends(authenticated)])

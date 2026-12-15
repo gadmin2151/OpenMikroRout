@@ -3,6 +3,14 @@
 node_modules
 data
 .env
+.env.*
+.local
+dist
+**/*.key
+**/*.pem
+**/*.sqlite3*
+**/*.backup
+**/*.log
 __pycache__
 .pytest_cache
 .mypy_cache

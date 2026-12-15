@@ -356,6 +356,26 @@
       }
     },
     {
+      "name": "IPv4 host expansion preserves a 128 character mixed list",
+      "expression": {
+        "kind": "condition",
+        "field": "address",
+        "op": "not_in",
+        "value": "192.0.2.17/24,192.0.3.1,192.0.3.2,192.0.3.3,192.0.3.4,192.0.3.5,192.0.3.6,192.0.3.7,192.0.3.8,192.0.3.9,192.0.3.10,192.0.3.11/32"
+      },
+      "canonical": {
+        "kind": "condition",
+        "field": "address",
+        "op": "not_in",
+        "value": "192.0.2.0/24,192.0.3.1,192.0.3.2,192.0.3.3,192.0.3.4,192.0.3.5,192.0.3.6,192.0.3.7,192.0.3.8,192.0.3.9,192.0.3.10,192.0.3.11"
+      },
+      "rows": [
+        { "row": { "address": "192.0.2.99" }, "matches": false },
+        { "row": { "address": "192.0.3.11" }, "matches": false },
+        { "row": { "address": "192.0.3.12" }, "matches": true }
+      ]
+    },
+    {
       "name": "IPv4 negative complements all observed addresses",
       "expression": {
         "kind": "condition",
@@ -886,6 +906,15 @@
         "field": "address",
         "op": "eq",
         "value": "192.0.2.0/24"
+      }
+    },
+    {
+      "name": "IPv4 rejects a 129 character list before normalization",
+      "expression": {
+        "kind": "condition",
+        "field": "address",
+        "op": "in",
+        "value": "192.0.2.117/24,192.0.3.1,192.0.3.2,192.0.3.3,192.0.3.4,192.0.3.5,192.0.3.6,192.0.3.7,192.0.3.8,192.0.3.9,192.0.3.10,192.0.3.11/32"
       }
     },
     {
