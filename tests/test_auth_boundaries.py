@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -32,6 +32,8 @@ READER = "boundary-test-reader-password"
 NEW_PASSWORD = "boundary-test-new-account-password"
 HEADERS = {"X-NAT-Request": "1"}
 PROOF = {"password": PASSWORD}
+# Bounded synchronization, including real password hashing on slow CI runners.
+WORKER_TIMEOUT = 30
 
 
 def authenticated_service(tmp_path: Path) -> tuple[AuthService, str]:
@@ -183,8 +185,8 @@ def test_streamed_body_cannot_outlive_original_authorization(
                 await release.wait()
                 yield encoded[1:]
 
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
             ) as client:
                 request = asyncio.create_task(
                     client.request(
@@ -218,7 +220,7 @@ def test_account_write_rechecks_token_and_actor_after_password_hash(
 
     def slow_hash(password: str) -> str:
         waiting.set()
-        assert release.wait(5)
+        assert release.wait(WORKER_TIMEOUT)
         return password_hash(password)
 
     monkeypatch.setattr("app.auth.password_hash", slow_hash)
@@ -230,11 +232,11 @@ def test_account_write_rechecks_token_and_actor_after_password_hash(
             proof=CredentialProof.model_validate(PROOF),
             client="admin",
         )
-        assert waiting.wait(5)
+        assert waiting.wait(WORKER_TIMEOUT)
         revoke(auth, token, change)
         release.set()
         with pytest.raises(AuthError) as error:
-            result.result(timeout=5)
+            result.result(timeout=WORKER_TIMEOUT)
         assert error.value.status == 401
     assert auth.require_store().by_name("late-admin") is None
 
@@ -371,14 +373,14 @@ def test_body_deadline_returns_408_without_mutation_or_revoking_valid_session(
     token, _ = auth.login("admin", PASSWORD, "admin")
     assert token
 
-    async def run() -> httpx.Response:
+    async def run() -> httpx2.Response:
         async def stalled() -> AsyncIterator[bytes]:
             yield b"{"
             await asyncio.sleep(1)
             yield b"}"
 
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
             return await client.post(
                 path,
@@ -442,7 +444,7 @@ def test_self_totp_mutation_remains_bound_to_original_session(
 
         def pause_here() -> None:
             waiting.set()
-            assert release.wait(5)
+            assert release.wait(WORKER_TIMEOUT)
 
         if pause == "password":
             original_password = auth._password
@@ -470,7 +472,7 @@ def test_self_totp_mutation_remains_bound_to_original_session(
                 headers={**HEADERS, "Cookie": f"nat_session={token}"},
                 json=body,
             )
-            assert waiting.wait(5)
+            assert waiting.wait(WORKER_TIMEOUT)
             if change == "logout":
                 auth.logout(token)
             elif change == "revoke":
@@ -479,7 +481,7 @@ def test_self_totp_mutation_remains_bound_to_original_session(
                 auth.require_store().update(actor.id, UserUpdate(username="renamed-viewer"), None)
             before_release = auth.require_store().by_id(actor.id)
             release.set()
-            response = result.result(timeout=5)
+            response = result.result(timeout=WORKER_TIMEOUT)
         assert response.status_code == 401
         assert "set-cookie" not in response.headers
         assert auth.require_store().by_id(actor.id) == before_release

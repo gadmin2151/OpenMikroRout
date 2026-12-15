@@ -370,7 +370,7 @@ class RevisionRequest(Model):
 
 
 class ConfirmRequest(Model):
-    token: str = Field(min_length=20, max_length=100)
+    token: str = Field(min_length=20, max_length=100, pattern=r"^[A-Za-z0-9_-]+$", repr=False)
 
 
 class LoginRequest(Model):

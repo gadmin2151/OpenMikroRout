@@ -10,7 +10,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, ParamSpec, Protocol, TypeVar
@@ -80,12 +80,67 @@ def run_command(args: list[str]) -> str:
     return result.stdout
 
 
-def _address_key(item: IpAddress) -> tuple[str, str]:
+AddressKey = tuple[str, str]
+RouteKey = tuple[str, str, str, int]
+
+
+def _address_key(item: IpAddress) -> AddressKey:
     return item.interface, item.address
 
 
-def _route_key(item: StaticRoute) -> tuple[str, str, str, int]:
+def _route_key(item: StaticRoute) -> RouteKey:
     return item.destination, item.gateway, item.interface, item.metric
+
+
+def _address_group(key: AddressKey) -> tuple[str, ipaddress.IPv4Network]:
+    return key[0], ipaddress.IPv4Interface(key[1]).network
+
+
+def _rerouted_gateways(
+    previous: Iterable[AddressKey], target: Iterable[AddressKey], routes: Iterable[StaticRoute]
+) -> set[RouteKey]:
+    """Let Linux pick the device again if a connected gateway subnet moves."""
+    changed = {_address_group(key) for key in previous} ^ {_address_group(key) for key in target}
+    if not changed:
+        return set()
+    networks = {network for _, network in changed}
+    rerouted: set[RouteKey] = set()
+    for route in routes:
+        if route.interface:
+            continue
+        gateway = ipaddress.IPv4Address(route.gateway)
+        if any(gateway in network for network in networks):
+            rerouted.add(_route_key(route))
+    return rerouted
+
+
+def _address_removals(
+    observed: list[dict[str, Any]],
+    wanted: set[AddressKey],
+    restore_primaries: frozenset[AddressKey] = frozenset(),
+) -> list[IpAddress]:
+    """Validate every removal before changing any route or address."""
+
+    managed = {
+        (row["interface"], row["address"]): row["secondary"] for row in observed if row["managed"]
+    }
+    foreign = {
+        _address_group((row["interface"], row["address"])) for row in observed if not row["managed"]
+    }
+    # On rollback a promoted secondary must make way for the original primary.
+    rebuild = {_address_group(key) for key in restore_primaries if managed.get(key) is not False}
+    removals: list[IpAddress] = []
+    # Remove secondaries first, as Linux can drop them implicitly with the primary.
+    for key in sorted(managed, key=lambda key: not managed[key]):
+        if key in wanted and _address_group(key) not in rebuild:
+            continue
+        if not managed[key] and _address_group(key) in foreign:
+            raise NetworkError(
+                f"Cannot remove primary {key[1]} while foreign "
+                "addresses share its subnet; move them before retrying"
+            )
+        removals.append(IpAddress(interface=key[0], address=key[1]))
+    return removals
 
 
 def address_command(binary: str, operation: str, item: IpAddress) -> list[str]:
@@ -219,11 +274,12 @@ def configuration_commands(
     addresses = {_address_key(item): item for item in target.addresses if item.enabled}
     old_routes = {_route_key(item): item for item in previous.routes if item.enabled}
     routes = {_route_key(item): item for item in target.routes if item.enabled}
+    rerouted = _rerouted_gateways(old_addresses, addresses, routes.values())
     return [
         *(
             route_command(ip_binary, "del", item)
             for key, item in old_routes.items()
-            if key not in routes
+            if key not in routes or key in rerouted
         ),
         *(
             address_command(ip_binary, "del", item)
@@ -238,7 +294,7 @@ def configuration_commands(
         *(
             route_command(ip_binary, "add", item)
             for key, item in routes.items()
-            if key not in old_routes
+            if key not in old_routes or key in rerouted
         ),
     ]
 
@@ -487,6 +543,9 @@ class LinuxNetworkDriver:
         if missing:
             raise NetworkError(f"Unknown network interface(s): {', '.join(missing)}")
         addresses = self._addresses()
+        _address_removals(
+            addresses, {_address_key(item) for item in target.addresses if item.enabled}
+        )
         for item in target.addresses:
             if not item.enabled:
                 continue
@@ -514,54 +573,59 @@ class LinuxNetworkDriver:
                 )
         self._test_service_configs(dnsmasq_configs(target, self.directory))
 
-    def _sync_resources(self, addresses: list[IpAddress], routes: list[StaticRoute]) -> None:
-        observed_addresses = self._addresses()
-        current_addresses = {
-            _address_key(IpAddress(interface=item["interface"], address=item["address"])): item
-            for item in observed_addresses
-            if item["managed"]
-        }
+    def _managed_routes(self, automatic: set[RouteKey]) -> dict[RouteKey, StaticRoute]:
+        current: dict[RouteKey, StaticRoute] = {}
+        for item in self._routes():
+            if not item["managed"]:
+                continue
+            route = StaticRoute(**{key: value for key, value in item.items() if key != "managed"})
+            # Linux reports a resolved device even when the route specified only a gateway.
+            inferred = (route.destination, route.gateway, "", route.metric)
+            current[inferred if inferred in automatic else _route_key(route)] = route
+        return current
+
+    def _sync_resources(
+        self,
+        addresses: list[IpAddress],
+        routes: list[StaticRoute],
+        *,
+        previous_routes: list[StaticRoute] | None = None,
+        restore_primaries: frozenset[AddressKey] = frozenset(),
+    ) -> None:
+        observed = self._addresses()
         wanted_addresses = {_address_key(item): item for item in addresses}
-        current_routes = {
-            _route_key(
-                StaticRoute(**{key: value for key, value in item.items() if key != "managed"})
-            ): item
-            for item in self._routes()
-            if item["managed"]
-        }
+        removals = _address_removals(observed, set(wanted_addresses), restore_primaries)
         wanted_routes = {_route_key(item): item for item in routes}
-        for route_key, live_route in current_routes.items():
+        # Only preserve inferred devices for unchanged gateway-only routes. Clearing a
+        # previously explicit device must let Linux resolve the gateway again.
+        automatic = {
+            _route_key(item)
+            for item in previous_routes or []
+            if item.enabled and not item.interface and _route_key(item) in wanted_routes
+        }
+        if automatic:
+            automatic -= _rerouted_gateways(
+                ((row["interface"], row["address"]) for row in observed if row["managed"]),
+                wanted_addresses,
+                routes,
+            )
+        current_routes = self._managed_routes(automatic)
+        for route_key, route in current_routes.items():
             if route_key not in wanted_routes:
-                route = StaticRoute(
-                    **{name: value for name, value in live_route.items() if name != "managed"}
-                )
                 run_command(route_command(self._ip(), "del", route))
-        for address_key, live_address in current_addresses.items():
-            if address_key not in wanted_addresses:
-                address_network = ipaddress.IPv4Interface(live_address["address"]).network
-                if not live_address.get("secondary", False) and any(
-                    other["interface"] == live_address["interface"]
-                    and not other["managed"]
-                    and ipaddress.IPv4Interface(other["address"]).network == address_network
-                    for other in observed_addresses
-                ):
-                    # Linux may remove secondary addresses when their primary is deleted.
-                    raise NetworkError(
-                        f"Cannot remove primary {live_address['address']} while foreign "
-                        "addresses share its subnet; move them before retrying"
-                    )
-                run_command(
-                    address_command(
-                        self._ip(),
-                        "del",
-                        IpAddress(
-                            interface=live_address["interface"], address=live_address["address"]
-                        ),
-                    )
-                )
+        for address in removals:
+            run_command(address_command(self._ip(), "del", address))
+        if removals:
+            # Depending on promote_secondaries the kernel may keep or drop siblings.
+            observed = self._addresses()
+        current_addresses = {
+            (row["interface"], row["address"]) for row in observed if row["managed"]
+        }
         for address_key, wanted_address in wanted_addresses.items():
             if address_key not in current_addresses:
                 run_command(address_command(self._ip(), "add", wanted_address))
+        if removals and wanted_routes:
+            current_routes = self._managed_routes(automatic)
         for route_key, wanted_route in wanted_routes.items():
             if route_key not in current_routes:
                 run_command(route_command(self._ip(), "add", wanted_route))
@@ -636,6 +700,7 @@ class LinuxNetworkDriver:
         self._sync_resources(
             [item for item in target.addresses if item.enabled],
             [item for item in target.routes if item.enabled],
+            previous_routes=previous.routes,
         )
         self._write_forwarding(target.forwarding)
         self._configure_services(dnsmasq_configs(target, self.directory))
@@ -653,7 +718,13 @@ class LinuxNetworkDriver:
             for item in snapshot["routes"]
         ]
         self._test_service_configs(snapshot["dnsmasq"])
-        self._sync_resources(addresses, routes)
+        primaries = frozenset(
+            (item["interface"], item["address"])
+            for item in snapshot["addresses"]
+            if item.get("secondary") is False
+        )
+        addresses.sort(key=lambda item: _address_key(item) not in primaries)
+        self._sync_resources(addresses, routes, restore_primaries=primaries)
         self._write_forwarding(snapshot["forwarding"])
         self._configure_services(snapshot["dnsmasq"])
         self._restore_admin_states(snapshot)

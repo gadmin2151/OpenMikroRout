@@ -590,12 +590,20 @@ class AuthService:
         finally:
             self.hash_slots.release()
 
+    def _decrypt_totp(
+        self, user_id: str, purpose: Literal["active", "pending"], ciphertext: str
+    ) -> str:
+        if self.vault is None:
+            raise AuthError(503, "Authenticator storage is unavailable")
+        try:
+            return self.vault.decrypt(user_id, purpose, ciphertext)
+        except RuntimeError as exc:
+            raise AuthError(503, "Authenticator storage is unavailable") from exc
+
     def _factor(self, db: sqlite3.Connection, user: UserRecord, code: str) -> None:
         if not user.totp_secret:
             return
-        if self.vault is None:
-            raise AuthError(503, "Authenticator storage is unavailable")
-        secret = self.vault.decrypt(user.id, "active", user.totp_secret)
+        secret = self._decrypt_totp(user.id, "active", user.totp_secret)
         counter = matching_counter(secret, code, self.clock(), user.totp_last_counter)
         if counter is not None:
             db.execute("UPDATE users SET totp_last_counter=? WHERE id=?", (counter, user.id))
@@ -760,7 +768,6 @@ class AuthService:
     ) -> tuple[TotpRecovery, str]:
         # Password verification and pending-key validation are separate from active 2FA.
         user = self.reauthenticate(actor, proof, client, clear_attempts=False, token=token)
-        assert self.vault is not None
         with self.lock:
             self._check_actor(token, user)
             with self.require_store().connection(write=True) as db:
@@ -776,7 +783,8 @@ class AuthService:
                     or not 0 <= self.clock() - current.totp_pending_at <= ENROLLMENT_SECONDS
                 ):
                     raise AuthError(409, "Authenticator setup expired or changed; start again")
-                secret = self.vault.decrypt(user.id, "pending", current.totp_pending)
+                secret = self._decrypt_totp(user.id, "pending", current.totp_pending)
+                assert self.vault is not None
                 counter = matching_counter(secret, proof.code.get_secret_value(), self.clock())
                 if counter is None:
                     # The failure must count towards the same proof-attempt limit.

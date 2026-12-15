@@ -136,16 +136,18 @@ def router_ready(data_dir: Path) -> bool:
                 key: json.loads(value)
                 for key, value in db.execute(
                     "SELECT key,value FROM state "
-                    "WHERE key IN ('config','applied','pending','runtime_error')"
+                    "WHERE key IN ('config','applied','pending','runtime_error','restore_plan')"
                 )
             }
         return (
-            rows.get("pending") is None
-            and rows.get("runtime_error") is None
-            and rows.get("config") == rows.get("applied")
-            and "config" in rows
+            {"config", "applied", "pending", "runtime_error"} <= rows.keys()
+            and rows["pending"] is None
+            and rows["runtime_error"] is None
+            and rows.get("restore_plan") is None
+            and isinstance(rows["config"], dict)
+            and rows["config"] == rows["applied"]
         )
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, ValueError, TypeError, RecursionError):
         return False
 
 

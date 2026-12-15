@@ -62,6 +62,34 @@ def companion_bundle(
             archive.addfile(item, io.BytesIO(body))
 
 
+def test_native_builder_refuses_to_label_an_arm64_build_as_amd64(tmp_path: Path) -> None:
+    binary = tmp_path / "arm64"
+    binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
+    output = tmp_path / "bundle"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parents[1] / "native/build_bundle.py"),
+            "--binary",
+            str(binary),
+            "--source-commit",
+            "a" * 40,
+            "--ndpi-source",
+            str(tmp_path),
+            "--ndpi-prefix",
+            str(tmp_path),
+            "--output",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode != 0 and "requires a Linux amd64" in result.stderr
+    assert not output.exists()
+
+
 def test_native_bundle_binds_binary_hashes_to_exact_release_source(tmp_path: Path) -> None:
     archive = tmp_path / "native.tar.gz"
     companion_bundle(archive)

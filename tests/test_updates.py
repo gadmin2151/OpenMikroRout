@@ -199,14 +199,15 @@ def test_signed_release_is_required_and_metadata_is_bound(tmp_path: Path) -> Non
     )
     source = Source()
     prefix = "https://github.com/" + REPOSITORY + "/releases/download/v0.4.0/"
+    assets = [
+        {"name": name, "browser_download_url": prefix + name}
+        for name in [MANIFEST_ASSET, SIGNATURE_ASSET, source.manifest.archive]
+    ]
     metadata = {
         "tag_name": "v0.4.0",
         "draft": False,
         "prerelease": False,
-        "assets": [
-            {"name": name, "browser_download_url": prefix + name}
-            for name in [MANIFEST_ASSET, SIGNATURE_ASSET, source.manifest.archive]
-        ],
+        "assets": assets,
     }
     values = {
         API_ROOT + "/releases/latest": json.dumps(metadata).encode(),
@@ -214,6 +215,28 @@ def test_signed_release_is_required_and_metadata_is_bound(tmp_path: Path) -> Non
         prefix + SIGNATURE_ASSET: base64.b64encode(signing.sign(source.raw)),
     }
     client = GitHubReleaseClient(public)
+    with (
+        patch.object(client, "download", return_value=b"null"),
+        pytest.raises(UpdateError, match="metadata"),
+    ):
+        client.release()
+    for invalid in (
+        {**metadata, "draft": None},
+        {**metadata, "prerelease": 0},
+        {**metadata, "assets": assets + [assets[0]]},
+        {**metadata, "assets": assets[:-1]},
+        {**metadata, "tag_name": "v0.5.0"},
+        {
+            **metadata,
+            "assets": [*assets[:2], {**assets[2], "browser_download_url": prefix + "other"}],
+        },
+    ):
+        with (
+            patch.object(client, "download", return_value=json.dumps(invalid).encode()) as download,
+            pytest.raises(UpdateError),
+        ):
+            client.release()
+        download.assert_called_once_with(API_ROOT + "/releases/latest", 262144)
     with patch.object(client, "download", side_effect=lambda url, limit: values[url]):
         assert client.release()[0] == source.manifest
         values[prefix + MANIFEST_ASSET] = source.raw.replace(b"0.4.0", b"0.5.0")
@@ -357,6 +380,30 @@ def test_backup_closes_wal_connections_before_syncing_snapshot(tmp_path: Path) -
             worker._backup(backup)
     with closing(original_connect(backup / "data/wal.sqlite3")) as restored:
         assert restored.execute("SELECT value FROM records").fetchall() == [("committed in WAL",)]
+
+
+@pytest.mark.parametrize("key", ["config", "applied", "pending", "runtime_error"])
+def test_updater_rejects_incomplete_router_state(tmp_path: Path, key: str) -> None:
+    config, _ = installation(tmp_path)
+    with closing(sqlite3.connect(config.data_dir / "linux.sqlite3")) as db, db:
+        db.execute("DELETE FROM state WHERE key=?", (key,))
+    assert not router_ready(config.data_dir)
+
+
+def test_updater_rejects_unreadable_metadata(tmp_path: Path) -> None:
+    config, _ = installation(tmp_path)
+    with closing(sqlite3.connect(config.data_dir / "linux.sqlite3")) as db, db:
+        db.execute("UPDATE state SET value=? WHERE key='pending'", ("[" * 2000 + "]" * 2000,))
+    assert not router_ready(config.data_dir)
+
+
+def test_updater_rejects_staged_restore_even_with_unchanged_config(tmp_path: Path) -> None:
+    config, _ = installation(tmp_path)
+    store = Store(config.data_dir / "linux.sqlite3", Configuration())
+    store.write({"restore_plan": {"revision": 1}}, "restore_staged")
+    assert not router_ready(config.data_dir)
+    store.write({"restore_plan": None}, "discarded")
+    assert router_ready(config.data_dir)
 
 
 def test_router_readiness_closes_its_database_handle(tmp_path: Path) -> None:

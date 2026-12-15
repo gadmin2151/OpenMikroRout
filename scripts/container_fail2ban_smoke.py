@@ -16,6 +16,7 @@ from typing import Any, cast
 
 BASE = "http://127.0.0.1:8088"
 DATA = Path(os.environ.get("OMR_DATA_DIR", "/data"))
+STARTUP_TIMEOUT = 60
 
 
 def main() -> None:
@@ -60,19 +61,37 @@ def main() -> None:
             ],
             env=environment,
         )
-        for _ in range(150):
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        try:
+            while process.poll() is None:
+                try:
+                    health = request("health")
+                    break
+                except urllib.error.HTTPError:
+                    raise
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("The Linux container startup timed out") from exc
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("The Linux container exited during startup")
+            assert health["mode"] == "linux"
+            # Once reachable, an authentication error is a failure, not a readiness retry.
+            request("login", {"username": "admin", "password": password})
+            assert (DATA / "fail2ban" / "engine.sock").exists()
+            return process
+        except BaseException:
+            cleanup(process)
+            raise
+
+    def cleanup(process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is None:
+            process.terminate()
             try:
-                assert request("health")["mode"] == "linux"
-                request("login", {"username": "admin", "password": password})
-                assert (DATA / "fail2ban" / "engine.sock").exists()
-                return process
-            except (OSError, urllib.error.URLError):
-                if process.poll() is not None:
-                    raise RuntimeError("The Linux container did not become healthy") from None
-                time.sleep(0.1)
-        process.terminate()
-        process.wait(timeout=15)
-        raise RuntimeError("The Linux container startup timed out")
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
 
     def stop(process: subprocess.Popen[bytes]) -> None:
         companion_pid = int((DATA / "fail2ban" / "engine.pid").read_text())
@@ -127,13 +146,7 @@ def main() -> None:
             "shutdown rollback and restart passed."
         )
     finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        cleanup(process)
 
 
 if __name__ == "__main__":

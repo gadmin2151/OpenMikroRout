@@ -1,5 +1,10 @@
 import { html, t, locale } from "./i18n.js";
-import { proofForm, proof, clearProof } from "./security-ui.js?v=1";
+import {
+  proofForm,
+  proof,
+  clearProof,
+  isCurrentDialog,
+} from "./security-ui.js?v=1";
 
 let status = null,
   error = "",
@@ -201,12 +206,16 @@ export async function handleUpdatesAction(button, ctx) {
     return false;
   if (!ctx.canWrite() || !ctx.currentUser)
     throw new Error(t("Нужна учётная запись full."));
+  const current = () => ctx.generation === ctx.getGeneration();
   await ctx.run(async () => {
     if (action === "updates-check") {
       try {
-        status = await ctx.api("updates/check", { method: "POST" });
+        const result = await ctx.api("updates/check", { method: "POST" });
+        if (!current()) return;
+        status = result;
         error = "";
       } catch (failure) {
+        if (!current()) return;
         error = failure.message;
       }
       ctx.render();
@@ -244,8 +253,11 @@ export async function handleUpdatesAction(button, ctx) {
       method: "POST",
       body: JSON.stringify(body),
     });
-    clearProof(ctx);
-    ctx.dialog.close();
+    if (!current()) return;
+    if (isCurrentDialog(ctx, button)) {
+      clearProof(ctx);
+      ctx.dialog.close();
+    }
     status.job = job;
     watchUpdate(job, ctx);
     ctx.render();

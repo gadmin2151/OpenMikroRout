@@ -1,7 +1,12 @@
 import { t, html, setLanguage, locale } from "./i18n.js";
 import { newUuid } from "./uuid.js";
 import { installCheckboxSelectEvents } from "./checkbox-select.js";
-import { assertDraftRevision } from "./draft-guards.js";
+import {
+  addressListUsers,
+  assertDraftRevision,
+  updateNameReferences,
+} from "./draft-guards.js";
+import { requestSignal } from "./request-signal.js";
 import {
   renderQueryBuilder,
   applyQueryBuilder,
@@ -363,8 +368,8 @@ async function api(path, options = {}) {
   const generation = authGeneration;
   const response = await fetch(`/api/${path}`, {
     credentials: "same-origin",
-    signal: AbortSignal.timeout(path === "apply" ? 45000 : 20000),
     ...fetchOptions,
+    signal: requestSignal(path, responseType, fetchOptions.signal),
     headers: {
       "Content-Type": "application/json",
       "X-NAT-Request": "1",
@@ -390,7 +395,7 @@ async function api(path, options = {}) {
           .map((x) => `${x.field ? x.field + ": " : ""}${x.message}`)
           .join("\n")
       : data.detail;
-    throw new Error(detail || html`Ошибка HTTP ${response.status}`);
+    throw new Error(t(detail || html`Ошибка HTTP ${response.status}`));
   }
   return data;
 }
@@ -513,7 +518,10 @@ function renderNavigation() {
   return renderSidebarNavigation(navigationContext());
 }
 async function refreshSecurity() {
-  if (state?.current_user) securityStatus = await api("me/totp");
+  if (!state?.current_user) return;
+  const generation = authGeneration;
+  const result = await api("me/totp");
+  if (generation === authGeneration) securityStatus = result;
 }
 async function refreshUsers() {
   if (!state || !canWrite() || !state.auth_enabled) {
@@ -870,10 +878,7 @@ function empty(ico, title, description) {
 function renderLists() {
   return html`<div class="toolbar"><button class="primary add" data-action="add-list" ${state.pending || offline ? "disabled" : ""}>${icon("plus")}Создать список</button><span class="muted">${state.config.address_lists.length} списков</span></div><div class="view-panel"><div class="list-grid">${state.config.address_lists
     .map((l) => {
-      const refs = [
-        ...state.config.rules,
-        ...(state.config.filter_rules || []),
-      ].filter((r) => r.src_list === l.name || r.dst_list === l.name).length;
+      const refs = addressListUsers(state.config, l.name).length;
       return html`<article class="address-card"><div class="address-card-head"><h3>${e(l.name)}</h3><button class="icon ghost" data-action="edit-list" data-id="${e(l.id)}" title="Редактировать список" aria-label="Редактировать ${e(l.name)}" ${state.pending ? "disabled" : ""}>${icon("edit")}</button></div>${l.comment ? html`<p>${e(l.comment)}</p>` : ""}<div class="addresses">${l.addresses.map((a) => html`<span class="address-chip">${e(a)}</span>`).join("")}</div><div class="address-card-foot"><span>${l.addresses.length} адресов · ${refs} правил</span><button class="small ghost" data-action="delete-list" data-id="${e(l.id)}" ${refs || state.pending ? "disabled" : ""} title="${refs ? t("Сначала уберите список из правил") : t("Удалить список")}">${icon("minus")}Удалить</button></div></article>`;
     })
     .join(
@@ -1750,7 +1755,7 @@ async function handleAction(button) {
       dialogFrame(
         t("Предпросмотр конфигурации"),
         t("Проверка не изменяет правила хоста."),
-        html`<p class="preview-note">${isDemo() ? t("Синтаксис конфигурации проверен приложением. Проверка ядром доступна только в Linux.") : t("Проверка iptables-restore --test успешно пройдена.")} Ниже — NAT, Firewall Filter, виртуальные интерфейсы и настройки IP / DHCP / DNS из общего черновика.</p><pre class="code-preview">${e(result.script)}</pre>${result.router ? html`<h3 class="preview-section-title">Firewall Filter</h3><pre class="code-preview">${e(result.router.filter_script || "")}</pre><h3 class="preview-section-title">Links · Bridge / VLAN / Virtual</h3><pre class="code-preview">${e(JSON.stringify(result.router.links || {}, null, 2))}</pre><h3 class="preview-section-title">IP · DHCP · DNS · Routes</h3><pre class="code-preview">${e(JSON.stringify(result.router.network || {}, null, 2))}</pre>${result.router.wireguard ? html`<h3 class="preview-section-title">WireGuard · interfaces / peers</h3><pre class="code-preview">${e(JSON.stringify(result.router.wireguard, null, 2))}</pre>` : ""}${result.router.system_lists ? html`<h3 class="preview-section-title">System address lists · GeoIP / Fail2ban</h3><pre class="code-preview">${e(JSON.stringify(result.router.system_lists, null, 2))}</pre>` : ""}${result.router.fail2ban ? html`<h3 class="preview-section-title">Fail2ban</h3><pre class="code-preview">${e(JSON.stringify(result.router.fail2ban, null, 2))}</pre>` : ""}${result.router.vpn_routes ? html`<h3 class="preview-section-title">WireGuard · source routing</h3><pre class="code-preview">${e(JSON.stringify(result.router.vpn_routes, null, 2))}</pre>` : ""}` : result.network ? html`<h3 class="preview-section-title">Network configuration</h3><pre class="code-preview">${e(JSON.stringify(result.network, null, 2))}</pre>` : ""}`,
+        html`<p class="preview-note">${isDemo() ? t("Синтаксис конфигурации проверен приложением. Проверка ядром доступна только в Linux.") : t("Проверка iptables-restore --test успешно пройдена.")} Ниже — NAT, Firewall Filter, виртуальные интерфейсы и настройки IP / DHCP / DNS из общего черновика.</p><pre class="code-preview">${e(result.script)}</pre>${result.router ? html`<h3 class="preview-section-title">Firewall Filter</h3><pre class="code-preview">${e(result.router.filter_script || "")}</pre><h3 class="preview-section-title">Links · Bridge / VLAN / Virtual</h3><pre class="code-preview">${e(JSON.stringify(result.router.links || {}, null, 2))}</pre><h3 class="preview-section-title">IP · DHCP · DNS · Routes</h3><pre class="code-preview">${e(JSON.stringify(result.router.network || {}, null, 2))}</pre>${result.router.wireguard ? html`<h3 class="preview-section-title">WireGuard · interfaces / peers</h3><pre class="code-preview">${e(JSON.stringify(result.router.wireguard, null, 2))}</pre>` : ""}${result.router.system_lists ? html`<h3 class="preview-section-title">System address lists · GeoIP / Fail2ban</h3><pre class="code-preview">${e(JSON.stringify(result.router.system_lists, null, 2))}</pre>` : ""}${result.router.fail2ban ? html`<h3 class="preview-section-title">Fail2ban</h3><pre class="code-preview">${e(JSON.stringify(result.router.fail2ban, null, 2))}</pre>` : ""}${result.router.applications ? html`<h3 class="preview-section-title">${t("Applications")}</h3><pre class="code-preview">${e(JSON.stringify(result.router.applications, null, 2))}</pre>` : ""}${result.router.vpn_routes ? html`<h3 class="preview-section-title">WireGuard · source routing</h3><pre class="code-preview">${e(JSON.stringify(result.router.vpn_routes, null, 2))}</pre>` : ""}` : result.network ? html`<h3 class="preview-section-title">Network configuration</h3><pre class="code-preview">${e(JSON.stringify(result.network, null, 2))}</pre>` : ""}`,
       );
       return;
     }
@@ -1790,10 +1795,7 @@ async function handleAction(button) {
       if (index >= 0) {
         const old = cfg.address_lists[index].name;
         cfg.address_lists[index] = item;
-        for (const r of [...cfg.rules, ...(cfg.filter_rules || [])]) {
-          if (r.src_list === old) r.src_list = item.name;
-          if (r.dst_list === old) r.dst_list = item.name;
-        }
+        updateNameReferences(cfg, "address_lists", old, item.name);
       } else cfg.address_lists.push(item);
       await saveConfig(cfg, draftRevision);
       dialog.close();

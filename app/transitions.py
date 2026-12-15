@@ -35,6 +35,18 @@ def interface_references(config: Configuration, name: str) -> list[str]:
             references.append(f"DHCP server {server.name}")
     if name in network.dns.listen_interfaces:
         references.append("DNS listener")
+    if name in config.discovery.interfaces:
+        references.append("neighbor discovery")
+    if name in config.scanning.interfaces:
+        references.append("scan settings")
+    if name in config.applications.interfaces:
+        references.append("application monitoring")
+    for profile in config.fail2ban.profiles:
+        if profile.in_interface == name:
+            references.append(f"Fail2ban profile {profile.name}")
+    for app_rule in config.applications.rules:
+        if name in (app_rule.in_interface, app_rule.out_interface):
+            references.append(f"application rule {app_rule.name}")
     for bridge in network.bridges:
         if name in bridge.members:
             references.append(f"bridge {bridge.name}")

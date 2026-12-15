@@ -298,17 +298,29 @@ class GitHubReleaseClient:
             version_tuple(version)
         try:
             metadata = json.loads(self.download(endpoint, 262144))
-            if metadata.get("draft") or metadata.get("prerelease"):
+            if not isinstance(metadata, dict):
+                raise UpdateError("Invalid GitHub release metadata")
+            if metadata.get("draft") is not False or metadata.get("prerelease") is not False:
                 raise UpdateError("Only published stable releases are supported")
+            tag = metadata["tag_name"]
+            if not isinstance(tag, str) or not tag.startswith("v"):
+                raise ValueError("Invalid release tag")
+            version_tuple(tag[1:])
+            prefix = f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
             assets = metadata["assets"]
             if not isinstance(assets, list) or len(assets) > 32:
                 raise ValueError("Invalid release assets")
-            urls = {str(asset["name"]): str(asset["browser_download_url"]) for asset in assets}
-            for name in (MANIFEST_ASSET, SIGNATURE_ASSET):
-                if name not in urls or not urls[name].startswith(
-                    "https://github.com/" + REPOSITORY + "/releases/download/"
-                ):
-                    raise UpdateError("The release does not contain a signed update package")
+            required = (MANIFEST_ASSET, SIGNATURE_ASSET, f"openmikrorout-{tag[1:]}.tar.gz")
+            urls: dict[str, str] = {}
+            for asset in assets:
+                name = asset["name"]
+                if name not in required:
+                    continue
+                if name in urls or asset["browser_download_url"] != prefix + name:
+                    raise UpdateError("Invalid or ambiguous release asset")
+                urls[name] = prefix + name
+            if len(urls) != len(required):
+                raise UpdateError("The release does not contain a signed update package")
             raw = self.download(urls[MANIFEST_ASSET], 8192)
             signature = base64.b64decode(
                 self.download(urls[SIGNATURE_ASSET], 256).strip(), validate=True
@@ -317,20 +329,15 @@ class GitHubReleaseClient:
             manifest = ReleaseManifest.model_validate_json(raw)
             if (
                 manifest.archive != f"openmikrorout-{manifest.version}.tar.gz"
-                or metadata.get("tag_name") != "v" + manifest.version
+                or tag != "v" + manifest.version
             ):
                 raise UpdateError("Release tag and signed manifest disagree")
             if version and manifest.version != version:
                 raise UpdateError("Unexpected update version")
-            archive_url = urls[manifest.archive]
-            if not archive_url.startswith(
-                "https://github.com/" + REPOSITORY + "/releases/download/v" + manifest.version + "/"
-            ):
-                raise UpdateError("Update archive does not belong to the pinned release")
-            return manifest, raw, archive_url
+            return manifest, raw, urls[manifest.archive]
         except InvalidSignature as exc:
             raise UpdateError("Update signature verification failed") from exc
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise UpdateError("Invalid signed GitHub release metadata") from exc
 
 

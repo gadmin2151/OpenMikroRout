@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  addressListUsers,
   assertDraftRevision,
   assertLinkRemoval,
   linkReferences,
+  updateNameReferences,
 } from "../../app/static/draft-guards.js";
 import { handleRouterAction } from "../../app/static/router-pages.js";
 
@@ -60,6 +62,57 @@ function config() {
     },
   };
 }
+test("managed links and lists retain their consumers across draft renames", () => {
+  const draft = config();
+  draft.network.interface_lists.push({ name: "inside", members: ["br-lan"] });
+  draft.network.dns.listen_interfaces = ["br-lan", "eth0"];
+  draft.network.wireguard_interfaces = [
+    { name: "wg", server_access: { wan_interface: "br-lan" } },
+  ];
+  draft.discovery = { interfaces: ["br-lan"] };
+  draft.scanning = { interfaces: ["br-lan"] };
+  draft.fail2ban = { profiles: [{ name: "ssh", in_interface: "br-lan" }] };
+  draft.applications = {
+    interfaces: ["br-lan"],
+    rules: [
+      {
+        name: "web",
+        src_list: "clients",
+        dst_list: "clients",
+        in_interface_list: "inside",
+        out_interface: "br-lan",
+      },
+    ],
+  };
+  draft.rules.push({
+    name: "nat",
+    in_interface: "br-lan",
+    src_list: "clients",
+  });
+  draft.filter_rules.push({
+    name: "filter",
+    dst_list: "clients",
+    out_interface_list: "inside",
+  });
+  assert.throws(() => assertLinkRemoval(draft, "bridges", "bridge"), /br-lan/);
+  assert.equal(addressListUsers(draft, "clients").length, 3);
+  updateNameReferences(draft, "bridges", "br-lan", "br-new");
+  updateNameReferences(draft, "interface_lists", "inside", "trusted");
+  updateNameReferences(draft, "address_lists", "clients", "office");
+  assert.deepEqual(linkReferences(draft, "br-lan"), []);
+  assert.equal(linkReferences(draft, "br-new").length, 9);
+  assert.deepEqual(draft.network.dns.listen_interfaces, ["br-new", "eth0"]);
+  assert.equal(
+    draft.network.wireguard_interfaces[0].server_access.wan_interface,
+    "br-new",
+  );
+  assert.equal(draft.fail2ban.profiles[0].in_interface, "br-new");
+  assert.equal(draft.filter_rules[0].out_interface_list, "trusted");
+  assert.equal(draft.applications.rules[0].in_interface_list, "trusted");
+  assert.equal(addressListUsers(draft, "clients").length, 0);
+  assert.equal(addressListUsers(draft, "office").length, 3);
+});
+
 function context(revision = 4) {
   const calls = [];
   const form = {

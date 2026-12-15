@@ -308,6 +308,37 @@ test("handshake age never claims connectivity before a handshake; list input is 
   ]);
 });
 
+test("a delayed WireGuard export never reopens a dismissed or replaced dialog", async () => {
+  for (const change of ["closed", "replaced", "session"]) {
+    resetWireGuard();
+    let generation = 0;
+    let frames = 0;
+    const confirm = { dataset: { action: "wg-export-confirm" } };
+    const ctx = {
+      ...context(),
+      getGeneration: () => generation,
+      run: (fn) => fn(),
+      dialog: { open: true, contains: (node) => node === confirm },
+      dialogFrame: () => frames++,
+      api: async () => {
+        if (change === "session") generation++;
+        if (change === "closed") ctx.dialog.open = false;
+        if (change === "replaced") ctx.dialog.contains = () => false;
+        clearWireGuardSecrets();
+        return { configuration: "test-only", filename: "test.conf" };
+      },
+    };
+    await handleWireGuardAction(
+      { dataset: { action: "wg-export", id: "one", client: "true" } },
+      ctx,
+    );
+    await handleWireGuardAction(confirm, ctx);
+    assert.equal(frames, 1);
+    await handleWireGuardAction({ dataset: { action: "wg-download" } }, ctx);
+  }
+  resetWireGuard();
+});
+
 test("private profiles are escaped and clearing them prevents a later stale download", async () => {
   resetWireGuard();
   let html = "";
@@ -320,7 +351,7 @@ test("private profiles are escaped and clearing them prevents a later stale down
     const ctx = {
       ...context(),
       run: (fn) => fn(),
-      dialog: { querySelectorAll: () => [] },
+      dialog: { open: true, contains: () => true, querySelectorAll: () => [] },
       dialogFrame: (_title, _subtitle, content) => {
         html = content;
       },

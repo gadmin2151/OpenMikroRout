@@ -2,7 +2,11 @@ import { t, html, locale } from "./i18n.js";
 import { newUuid } from "./uuid.js";
 import { checkboxSelect } from "./checkbox-select.js";
 import { addressListChoices } from "./protection-ui.js?v=3";
-import { assertDraftRevision, assertLinkRemoval } from "./draft-guards.js";
+import {
+  assertDraftRevision,
+  assertLinkRemoval,
+  updateNameReferences,
+} from "./draft-guards.js";
 import { reorderRules } from "./rule-order.js";
 import {
   withRuleNegation,
@@ -794,45 +798,6 @@ function readForm(schema, form, original) {
     result.negate = collectRuleNegations(form, result);
   }
   return result;
-}
-
-function updateNameReferences(config, kind, oldName, newName) {
-  if (!oldName || oldName === newName) return;
-  const network = config.network;
-  if (kind === "pools")
-    for (const server of network.dhcp_servers || [])
-      if (server.pool === oldName) server.pool = newName;
-  if (kind === "dhcp_servers")
-    for (const lease of network.dhcp_reservations || [])
-      if (lease.server === oldName) lease.server = newName;
-  if (kind === "interface_lists")
-    for (const rule of [...config.rules, ...(config.filter_rules || [])])
-      for (const key of ["in_interface_list", "out_interface_list"])
-        if (rule[key] === oldName) rule[key] = newName;
-  if (["bridges", "vlans", "virtual_interfaces"].includes(kind)) {
-    for (const item of [
-      ...(network.addresses || []),
-      ...(network.routes || []),
-      ...(network.dhcp_servers || []),
-    ])
-      if (item.interface === oldName) item.interface = newName;
-    for (const vlan of network.vlans || [])
-      if (vlan.parent === oldName) vlan.parent = newName;
-    for (const item of [
-      ...(network.bridges || []),
-      ...(network.interface_lists || []),
-    ])
-      item.members = item.members.map((name) =>
-        name === oldName ? newName : name,
-      );
-    if (network.dns)
-      network.dns.listen_interfaces = network.dns.listen_interfaces.map(
-        (name) => (name === oldName ? newName : name),
-      );
-    for (const rule of [...config.rules, ...(config.filter_rules || [])])
-      for (const key of ["in_interface", "out_interface"])
-        if (rule[key] === oldName) rule[key] = newName;
-  }
 }
 
 export async function handleRouterAction(button, ctx) {

@@ -1,5 +1,6 @@
 import { html, t, locale, getLanguage } from "./i18n.js";
 import { checkboxSelect } from "./checkbox-select.js";
+import { sortConnectionRows } from "./connections-ui.js?v=6";
 import { assertDraftRevision } from "./draft-guards.js";
 import { reorderRules } from "./rule-order.js";
 import { newUuid } from "./uuid.js";
@@ -148,6 +149,7 @@ let detailController = null;
 let detailSerial = 0;
 let pickerError = "";
 let sorting = { catalog: null, connections: null };
+let renderedResults = new WeakMap();
 let installed = new WeakSet();
 
 const config = (ctx) =>
@@ -408,15 +410,35 @@ function sortable(ctx, kind, key, text) {
     current = order?.key === key;
   return html`<th scope="col" class="${["packets", "bytes"].includes(key) ? "numeric" : ""}" aria-sort="${current ? order.direction : "none"}"><button type="button" class="connection-sort table-sort-button" data-action="apps-sort" data-kind="${kind}" data-key="${key}" title="Сортировка текущей страницы">${ctx.e(t(text))}<span aria-hidden="true">${current ? (order.direction === "ascending" ? "▲" : "▼") : "↕"}</span></button></th>`;
 }
+function connectionName(row) {
+  return (
+    entryName(catalogEntries.get(row.application_id)) ||
+    row.application_name ||
+    row.application_id ||
+    row.protocol_name ||
+    t("Не определено")
+  );
+}
 function sorted(items, kind) {
   const order = sorting[kind];
   if (!order) return items;
+  if (
+    kind === "connections" &&
+    ["source", "destination", "packets", "bytes"].includes(order.key)
+  )
+    return sortConnectionRows(items, {
+      column: order.key,
+      direction: order.direction,
+    });
   const collator = new Intl.Collator(locale(), {
     numeric: true,
     sensitivity: "base",
   });
-  const value = (entry) =>
-    order.key === "name" ? entryName(entry) : entry[order.key];
+  const value = (entry) => {
+    if (order.key === "name") return entryName(entry);
+    if (order.key === "application_id") return connectionName(entry);
+    return entry[order.key];
+  };
   return items
     .map((entry, index) => ({ entry, index }))
     .sort((a, b) => {
@@ -545,7 +567,7 @@ function connectionsRows(ctx) {
     sorted(array(data.items), "connections")
       .map(
         (row) =>
-          html`<tr><td><strong>${ctx.e(entryName(catalogEntries.get(row.application_id)) || row.application_name || row.application_id || row.protocol_name || t("Не определено"))}</strong>${!row.application_id && row.protocol_name ? html`<small class="cell-note">Протокол DPI вне каталога</small>` : ""}<small class="cell-note">${ctx.e(row.interface || "—")}</small></td><td class="mono apps-endpoint">${ctx.e(endpoint(row.source, row.source_port))}</td><td class="mono apps-endpoint">${ctx.e(endpoint(row.destination, row.destination_port))}<small class="cell-note">${ctx.e(row.translated_destination || "")}</small></td><td>${ctx.e(String(row.protocol || "—").toUpperCase())}<small class="cell-note">${ctx.e(row.protocol_name || "")}</small></td><td>${ctx.e(label(row.classification_state))}</td><td><span class="apps-decision ${observing ? "observe" : ["allow", "block", "probe", "fallback"].includes(row.decision) ? row.decision : ""}">${ctx.e(observing ? t("Наблюдение") : label(row.decision))}</span><small class="cell-note">${ctx.e(observing ? t("Не применяется") : row.observed_verdict || row.effective_verdict || "—")}</small></td><td class="mono">${ctx.e(observing && row.state === "UNKNOWN" ? "—" : row.state || "—")}</td><td class="mono numeric">${ctx.e(number(row.packets))}</td><td class="mono numeric">${ctx.e(number(row.bytes))}</td><td>${ctx.e(row.method || "—")}<small class="cell-note">${ctx.e(row.rule_name || row.reason || "—")}</small></td></tr>`,
+          html`<tr><td><strong>${ctx.e(connectionName(row))}</strong>${!row.application_id && row.protocol_name ? html`<small class="cell-note">Протокол DPI вне каталога</small>` : ""}<small class="cell-note">${ctx.e(row.interface || "—")}</small></td><td class="mono apps-endpoint">${ctx.e(endpoint(row.source, row.source_port))}</td><td class="mono apps-endpoint">${ctx.e(endpoint(row.destination, row.destination_port))}<small class="cell-note">${ctx.e(row.translated_destination || "")}</small></td><td>${ctx.e(String(row.protocol || "—").toUpperCase())}<small class="cell-note">${ctx.e(row.protocol_name || "")}</small></td><td>${ctx.e(label(row.classification_state))}</td><td><span class="apps-decision ${observing ? "observe" : ["allow", "block", "probe", "fallback"].includes(row.decision) ? row.decision : ""}">${ctx.e(observing ? t("Наблюдение") : label(row.decision))}</span><small class="cell-note">${ctx.e(observing ? t("Не применяется") : row.observed_verdict || row.effective_verdict || "—")}</small></td><td class="mono">${ctx.e(observing && row.state === "UNKNOWN" ? "—" : row.state || "—")}</td><td class="mono numeric">${ctx.e(number(row.packets))}</td><td class="mono numeric">${ctx.e(number(row.bytes))}</td><td>${ctx.e(row.method || "—")}<small class="cell-note">${ctx.e(row.rule_name || row.reason || "—")}</small></td></tr>`,
       )
       .join("") ||
     html`<tr><td colspan="10" class="users-empty">${engineReady() ? t("Прикладных соединений пока нет.") : t("Движок недоступен: реальные прикладные потоки не собираются.")}</td></tr>`
@@ -686,21 +708,49 @@ function settingsPage(ctx) {
 export function renderApplications(ctx, view = "applications_rules") {
   return html`<div class="feature-page apps-page"><div class="apps-tabs" role="tablist" aria-label="Applications">${tabs.map(([key, text]) => html`<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-action="view" data-view="${key}">${t(text)}</button>`).join("")}</div><div id="applications-status">${statusMarkup(ctx)}</div>${view === "applications_catalog" ? html`${renderQueryBuilder("applications-catalog", applicationCatalogQuerySchema, { applyAction: "apps-catalog-filter" })}<div class="apps-refresh">${button(ctx, "apps-refresh", "Обновить", "", "refresh")}</div><div id="applications-results">${catalogRows(ctx)}</div>` : view === "applications_connections" ? html`${renderQueryBuilder("applications-connections", applicationConnectionQuerySchema, { applyAction: "apps-connections-filter" })}<div class="apps-refresh">${button(ctx, "apps-refresh", "Обновить", "", "refresh")}</div><div id="applications-results">${connectionsRows(ctx)}</div>` : view === "applications_settings" ? settingsPage(ctx) : rulesPage(ctx)}</div>`;
 }
+function paintResults(ctx, view, results) {
+  const focused = document.activeElement;
+  const inside = results.contains?.(focused);
+  const action = focused?.dataset?.action;
+  // Sort and page buttons stay in a fixed order. Other focused controls may
+  // hold an edit or a selection, so leave their DOM untouched during polling.
+  if (inside && !["apps-sort", "apps-page"].includes(action)) return;
+  const markup =
+    view === "applications_catalog"
+      ? catalogRows(ctx)
+      : view === "applications_connections"
+        ? connectionsRows(ctx)
+        : view === "applications_rules"
+          ? ruleRows(ctx)
+          : "";
+  // Browsers normalize attributes in innerHTML. Compare the source strings
+  // so an unchanged poll does not replace and refocus the same buttons.
+  if (!markup || renderedResults.get(results) === markup) return;
+  const controls = () =>
+    Array.from(results.querySelectorAll(`[data-action="${action}"]`));
+  const index = inside ? controls().indexOf(focused) : -1;
+  const { scrollLeft = 0, scrollTop = 0 } =
+    results.querySelector?.(".table-scroll") || {};
+  results.innerHTML = markup;
+  renderedResults.set(results, markup);
+  const scroll = results.querySelector?.(".table-scroll");
+  if (scroll) {
+    scroll.scrollLeft = scrollLeft;
+    scroll.scrollTop = scrollTop;
+  }
+  if (index >= 0) {
+    const buttons = controls();
+    const target = buttons[index]?.disabled
+      ? buttons.find((item) => !item.disabled)
+      : buttons[index];
+    target?.focus({ preventScroll: true });
+  }
+}
 function paint(ctx, view) {
   const node = document.querySelector("#applications-status");
   if (node) node.innerHTML = statusMarkup(ctx);
   const results = document.querySelector("#applications-results");
-  if (results && !results.contains?.(document.activeElement)) {
-    const markup =
-      view === "applications_catalog"
-        ? catalogRows(ctx)
-        : view === "applications_connections"
-          ? connectionsRows(ctx)
-          : view === "applications_rules"
-            ? ruleRows(ctx)
-            : "";
-    if (markup && results.innerHTML !== markup) results.innerHTML = markup;
-  }
+  if (results) paintResults(ctx, view, results);
   if (view === "applications_rules") updateRuleControls(ctx);
   const update = document.querySelector("#applications-update-status");
   if (update) update.textContent = catalogJobMessage();
@@ -1408,6 +1458,7 @@ export function resetApplications() {
   catalogLabelFailure = null;
   selection = new Set();
   sorting = { catalog: null, connections: null };
+  renderedResults = new WeakMap();
   pickerError = "";
   for (const scope of scopes) resetQueryBuilder(scope);
 }

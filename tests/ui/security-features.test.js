@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderSecurity } from "../../app/static/security-ui.js";
+import {
+  handleSecurityAction,
+  renderSecurity,
+} from "../../app/static/security-ui.js";
 import {
   renderUpdates,
   handleUpdatesAction,
@@ -71,6 +74,68 @@ test("security page defaults to disabled and never interpolates account markup o
   });
   assert.match(active, /2FA включена/);
   assert.match(active, /<b>7<\/b>/);
+});
+
+test("late authenticator responses stay in their original session and dialog", async () => {
+  const original = globalThis.FormData;
+  globalThis.FormData = class {
+    get() {
+      return "";
+    }
+  };
+  try {
+    for (const action of ["security-setup", "security-confirm"]) {
+      for (const change of ["session", "closed", "replaced", "current"]) {
+        let generation = 1;
+        let active = true;
+        let shown = 0;
+        let refreshed = 0;
+        let statusReads = 0;
+        const button = { dataset: { action } };
+        const enrollment = { innerHTML: "" };
+        const dialog = {
+          open: true,
+          contains: (node) => node === button && active,
+          querySelectorAll: () => [],
+          querySelector: (selector) =>
+            selector === "#security-enrollment"
+              ? enrollment
+              : { reportValidity: () => true, focus: () => {} },
+        };
+        await handleSecurityAction(button, {
+          ...ctx,
+          dialog,
+          generation,
+          getGeneration: () => generation,
+          run: (fn) => fn(),
+          refreshCurrentUser: () => refreshed++,
+          refreshSecurity: () => statusReads++,
+          dialogFrame: () => shown++,
+          api: async () => {
+            if (change === "session") generation++;
+            if (change === "closed") dialog.open = false;
+            if (change === "replaced") active = false;
+            return { secret: "example", recovery_codes: ["example"] };
+          },
+        });
+        assert.equal(
+          Boolean(enrollment.innerHTML),
+          action === "security-setup" && change === "current",
+        );
+        assert.equal(
+          shown,
+          Number(action === "security-confirm" && change === "current"),
+        );
+        assert.equal(
+          refreshed,
+          Number(action === "security-confirm" && change !== "session"),
+        );
+        assert.equal(statusReads, refreshed);
+      }
+    }
+  } finally {
+    globalThis.FormData = original;
+  }
 });
 
 test("forged update actions are rejected before any request or dialog", async () => {

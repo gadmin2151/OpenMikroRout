@@ -1,4 +1,8 @@
 export const messagesExtra = {
+  "Authenticator storage is unavailable": [
+    "Хранилище 2FA недоступно. Обратитесь к администратору.",
+    "Authenticator storage is unavailable. Contact your administrator.",
+  ],
   "Allow приложений выше этого запрета порта": [
     "Allow приложений выше этого запрета порта",
     "Application Allow overrides this port deny",

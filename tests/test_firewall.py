@@ -1,3 +1,4 @@
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -19,6 +20,44 @@ def make_service(tmp_path: Path, seconds: int = 60) -> FirewallService:
 
 def changed_config() -> Configuration:
     return Configuration(rules=[NatRule(name="Web", to_address="192.168.1.10", dst_ports="443")])
+
+
+def test_state_is_one_bounded_snapshot_without_leaking_restore_data(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    service.store.write({"restore_plan": {"accounts": ["example"]}}, "staged")
+    db = service.store.connect()
+    queries: list[str] = []
+    db.set_trace_callback(queries.append)
+    with mock_patch.object(service.store, "connect", return_value=db) as connect:
+        state = service.state()
+    connect.assert_called_once_with()
+    assert len(queries) == 1 and "WHERE key IN" in queries[0]
+    assert state["dirty"] and state["restore_accounts"] and "restore_plan" not in state
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        db.execute("SELECT 1")
+
+
+def test_storage_rejects_missing_fields_and_closes_after_failed_transactions(
+    tmp_path: Path,
+) -> None:
+    store = make_service(tmp_path).store
+    assert store.read_many() == {}
+    with pytest.raises(KeyError):
+        store.read_many("revision", "missing")
+    db = store.connect()
+    db.execute(
+        "CREATE TEMP TRIGGER reject_audit BEFORE INSERT ON audit "
+        "BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"
+    )
+    with (
+        mock_patch.object(store, "connect", return_value=db),
+        pytest.raises(sqlite3.IntegrityError, match="audit unavailable"),
+    ):
+        store.write({"revision": 1}, "stage")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        db.execute("SELECT 1")
+    assert store.read("revision") == 0
+    assert not store.audit()
 
 
 def test_compiles_lists_and_skips_disabled() -> None:

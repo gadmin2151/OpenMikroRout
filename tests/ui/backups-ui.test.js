@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   renderBackups,
   handleBackupAction,
+  handleBackupInput,
   resetBackups,
 } from "../../app/static/backups-ui.js";
 import { isReadAction } from "../../app/static/access-ui.js";
@@ -72,6 +73,80 @@ function inspectFixture() {
   };
 }
 
+test("changing an import forgets its archive password and invalidates preview", async () => {
+  const previous = globalThis.document;
+  const form = inspectFixture().querySelector("#backup-import-form");
+  const pass = form.querySelector('[name="archive_password"]');
+  let removed = false;
+  globalThis.document = {
+    querySelector: (selector) =>
+      selector === ".backup-preview"
+        ? { remove: () => (removed = true) }
+        : form,
+  };
+  try {
+    pass.value = "obsolete";
+    handleBackupInput({ target: { name: "file", closest: () => form } });
+    assert.equal(pass.value, "");
+    assert.equal(removed, true);
+    pass.value = "unused";
+    let submitted;
+    await handleBackupAction(
+      { dataset: { action: "backup-inspect" } },
+      {
+        ...context(),
+        api: async (_, options) => {
+          submitted = JSON.parse(options.body);
+          return {};
+        },
+      },
+    );
+    assert.equal(submitted.kind, "rsc");
+    assert.ok(!Object.hasOwn(submitted, "archive_password"));
+    assert.equal(pass.value, "");
+  } finally {
+    globalThis.document = previous;
+    resetBackups();
+  }
+});
+
+test("replacing a file during reading or inspection cannot stage stale data", async () => {
+  const previous = globalThis.document;
+  try {
+    for (const when of ["read", "inspect"]) {
+      const form = inspectFixture().querySelector("#backup-import-form");
+      let selected = {
+        name: "sample.json",
+        size: 2,
+        text: async () => {
+          if (when === "read") selected = {};
+          return "{}";
+        },
+      };
+      form.querySelector = (selector) =>
+        selector === '[name="file"]' ? { files: [selected] } : { value: "" };
+      globalThis.document = { querySelector: () => form };
+      let calls = 0;
+      await handleBackupAction(
+        { dataset: { action: "backup-inspect" } },
+        {
+          ...context(),
+          render: () => assert.fail("stale preview"),
+          api: async () => {
+            calls++;
+            selected = {};
+            return {};
+          },
+        },
+      );
+      assert.equal(calls, Number(when === "inspect"));
+    }
+  } finally {
+    globalThis.document = previous;
+    resetBackups();
+  }
+});
+
 test("preview escapes uploaded text and cannot stage after another session edits the draft", async () => {
   const previous = globalThis.document;
   globalThis.document = inspectFixture();
@@ -139,6 +214,27 @@ test("backup preview names application rules in the selected profile language", 
     globalThis.document = previous;
     setLanguage("ru");
     resetBackups();
+  }
+});
+
+test("closing or replacing the backup dialog cancels a late download", async () => {
+  for (const change of ["closed", "replaced", "session"]) {
+    const ctx = context();
+    const input = { reportValidity: () => true, value: "test-archive-value" };
+    ctx.state.auth_enabled = false;
+    ctx.dialog = {
+      open: true,
+      contains: () => true,
+      querySelector: () => input,
+      close: () => assert.fail("unrelated dialog closed"),
+    };
+    ctx.api = async () => {
+      if (change === "closed") ctx.dialog.open = false;
+      if (change === "replaced") ctx.dialog.contains = () => false;
+      if (change === "session") ctx.getGeneration = () => 2;
+      return new globalThis.Blob(["test"]);
+    };
+    await handleBackupAction({ dataset: { action: "backup-create" } }, ctx);
   }
 });
 

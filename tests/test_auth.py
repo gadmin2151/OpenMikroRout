@@ -75,6 +75,27 @@ def test_accounts_are_hashed_private_and_never_exposed(client: TestClient, tmp_p
     )
 
 
+def test_pending_token_is_only_visible_to_full_users(client: TestClient) -> None:
+    login(client)
+    pending = client.post("/api/apply", headers=HEADERS, json={"revision": 0}).json()["pending"]
+    assert pending["token"]
+    bad = client.post("/api/confirm", headers=HEADERS, json={"token": "ж" * 32})
+    assert bad.status_code == 422
+    assert "ж" not in bad.text
+    assert client.post("/api/logout", headers=HEADERS).is_success
+    login(client, "viewer", READ_PASSWORD)
+    visible = client.get("/api/state").json()["pending"]
+    assert visible == {"deadline": pending["deadline"], "error": None}
+    assert (
+        client.post("/api/confirm", headers=HEADERS, json={"token": pending["token"]}).status_code
+        == 403
+    )
+    assert client.post("/api/logout", headers=HEADERS).is_success
+    login(client)
+    assert client.get("/api/state").json()["pending"] == pending
+    assert client.post("/api/confirm", headers=HEADERS, json={"token": pending["token"]}).is_success
+
+
 def test_read_account_has_view_access_and_all_write_operations_are_blocked(
     client: TestClient,
 ) -> None:

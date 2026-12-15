@@ -165,6 +165,21 @@ test("checking GitHub remains available before acceptance and cannot itself acce
   assert.equal(f.value.ndpi_license.accepted, false);
 });
 
+test("a check that finishes after logout cannot restore update data or errors", async () => {
+  for (const fail of [false, true]) {
+    const f = fixture();
+    f.ctx.api = async () => {
+      resetUpdates();
+      f.ctx.getGeneration = () => 2;
+      if (fail) throw new Error("stale check");
+      return f.value;
+    };
+    f.ctx.render = () => assert.fail("render after logout");
+    await handleUpdatesAction(action("updates-check"), f.ctx);
+    assert.doesNotMatch(renderUpdates(f.ctx), /stale check|0\.11\.0/);
+  }
+});
+
 test("license notices, profile and version are escaped; metadata cannot inject an outbound URL", async () => {
   const unsafe = '<img src=x onerror="bad()">';
   const f = fixture({

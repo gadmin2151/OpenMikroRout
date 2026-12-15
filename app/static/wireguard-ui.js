@@ -1,7 +1,12 @@
 import { t, html, locale } from "./i18n.js";
 import { newUuid } from "./uuid.js";
 import { assertDraftRevision, assertLinkRemoval } from "./draft-guards.js";
-import { proofForm, proof, clearProof } from "./security-ui.js?v=1";
+import {
+  proofForm,
+  proof,
+  clearProof,
+  isCurrentDialog,
+} from "./security-ui.js?v=1";
 import { interfaceNames } from "./router-pages.js?v=10";
 import {
   renderQueryBuilder,
@@ -459,7 +464,7 @@ export async function handleWireGuardAction(button, ctx) {
         method: "POST",
         body: JSON.stringify({ ...editing, proof: credentials }),
       });
-      if (ctx.getGeneration() !== generation) return;
+      if (!isCurrentDialog(ctx, button)) return;
       clearProof(ctx);
       privateProfile = result;
       ctx.dialogFrame(
