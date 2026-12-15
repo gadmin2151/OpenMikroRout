@@ -21,6 +21,7 @@ from app.main import Settings, create_app
 from app.models import Configuration
 from app.storage import Store
 from app.update_worker import (
+    SystemdControl,
     UpdateWorker,
     extract_package,
     installed_version,
@@ -41,9 +42,11 @@ from app.updates import (
     UpdateJob,
     UpdateService,
     atomic_json,
+    installed_commit,
     private_json,
     valid_download_url,
 )
+from app.version import VERSION
 
 PASSWORD = "test-only-update-administrator-password"
 COMMIT = "a" * 40
@@ -97,19 +100,19 @@ def archive_bytes(files: dict[str, bytes]) -> bytes:
     return output.getvalue()
 
 
-def release() -> tuple[ReleaseManifest, bytes, bytes]:
+def release(version: str = "0.4.0") -> tuple[ReleaseManifest, bytes, bytes]:
     files = {
         "app/main.py": b"# signed code\n",
-        "app/version.py": b'VERSION="0.4.0"\n',
+        "app/version.py": f'VERSION="{version}"\n'.encode(),
         "app/update_worker.py": b"# signed worker\n",
         "requirements.lock": b"example==1.0\n",
-        "release.json": json.dumps({"version": "0.4.0", "commit": COMMIT}).encode(),
+        "release.json": json.dumps({"version": version, "commit": COMMIT}).encode(),
     }
     archive = archive_bytes(files)
     manifest = ReleaseManifest(
-        version="0.4.0",
+        version=version,
         commit=COMMIT,
-        archive="openmikrorout-0.4.0.tar.gz",
+        archive=f"openmikrorout-{version}.tar.gz",
         sha256=hashlib.sha256(archive).hexdigest(),
         size=len(archive),
     )
@@ -124,7 +127,7 @@ class Source:
         return (
             self.manifest,
             self.raw,
-            "https://github.com/gadmin2151/OpenMikroRout/releases/download/v0.4.0/package",
+            f"https://github.com/{REPOSITORY}/releases/download/v{self.manifest.version}/package",
         )
 
     def download(self, url: str, limit: int) -> bytes:
@@ -342,6 +345,39 @@ def test_successful_update_preserves_users_keys_and_configuration(tmp_path: Path
             ("new-migration",),
         ]
     assert control.calls == ["stop", "start:0.4.0", "health:0.4.0"]
+
+
+def test_worker_finishes_archive_cleanup_before_installing(tmp_path: Path) -> None:
+    config, source = installation(tmp_path)
+    control = Control(config)
+
+    def installer(target: Path, manifest: ReleaseManifest) -> None:
+        assert not list(config.state_dir.glob("*.tar.gz"))
+        assert not control.calls
+        assert installed_version(target) == manifest.version
+        raise UpdateError("test install error")
+
+    with pytest.raises(UpdateError, match="test install error"):
+        UpdateWorker(config, control, client=source, installer=installer).run()
+    assert not control.calls
+    assert installed_version(config.install_dir) == "0.3.0"
+    assert private_json(config.state_dir / "job.json")["phase"] == "failed"
+
+
+def test_health_waits_for_new_linux_service_and_valid_json(tmp_path: Path) -> None:
+    config, _ = installation(tmp_path)
+    replies = [
+        io.BytesIO(b"null"),
+        io.BytesIO(b'{"version":"0.3.0","mode":"linux","status":"ok"}'),
+        io.BytesIO(b'{"version":"0.4.0","mode":"demo","status":"ok"}'),
+        io.BytesIO(b'{"version":"0.4.0","mode":"linux","status":"ok"}'),
+    ]
+    with (
+        patch("app.update_worker.urllib.request.urlopen", side_effect=replies) as fetch,
+        patch("app.update_worker.time.sleep"),
+    ):
+        assert SystemdControl(config).healthy("0.4.0")
+    assert fetch.call_count == len(replies)
 
 
 def test_backup_closes_wal_connections_before_syncing_snapshot(tmp_path: Path) -> None:
@@ -573,6 +609,7 @@ def test_update_queue_is_single_use_and_requires_a_fresh_verified_offer(tmp_path
     launched = []
     service = UpdateService(False, tmp_path / "none", runner=lambda: launched.append(True))
     service.config = config
+    service.error = ""
     service.manifest, service.raw_manifest = source.manifest, source.raw
     service.latest = ReleaseOffer(
         version="0.4.0", commit=COMMIT, available=True, check_id="d" * 32, checked_at=time.time()
@@ -581,8 +618,151 @@ def test_update_queue_is_single_use_and_requires_a_fresh_verified_offer(tmp_path
         service.queue("e" * 32)
     job = service.queue("d" * 32)
     assert job.phase == "queued" and launched == [True]
+    assert service.status().latest is None
     with pytest.raises(UpdateError):
         service.queue("d" * 32)
+    for phase in ("succeeded", "failed"):
+        finished = job.model_copy(update={"phase": phase})
+        atomic_json(config.state_dir / "job.json", finished.model_dump())
+        assert service.status().latest is None
+        with pytest.raises(UpdateError, match="Check for a newer signed release"):
+            service.queue("d" * 32)
+    assert launched == [True]
+
+
+def test_invalid_verification_key_disables_updates_but_keeps_job_visible(tmp_path: Path) -> None:
+    config, _ = installation(tmp_path)
+    with patch.object(UpdateConfig, "load", return_value=config):
+        service = UpdateService(True, tmp_path / "none")
+    status = service.status()
+    assert not status.enabled and status.error and status.latest is None
+    assert status.job and status.job.phase == "queued"
+    assert service.active()
+    with pytest.raises(UpdateError):
+        service.check()
+
+
+def test_update_check_cache_and_expiry(tmp_path: Path) -> None:
+    config, source = installation(tmp_path)
+    (config.state_dir / "job.json").unlink()
+    now = 1000.0
+    with (
+        patch.object(UpdateConfig, "load", return_value=config),
+        patch("app.updates.GitHubReleaseClient") as github,
+        patch("app.updates.VERSION", "0.3.0"),
+    ):
+        service = UpdateService(True, tmp_path / "none", clock=lambda: now)
+        fetch = github.return_value.release
+        fetch.return_value = source.release()
+        latest = service.check().latest
+        assert latest and latest.available and not latest.expired
+        assert latest.expires_at == now + 600
+        now += 59
+        assert service.check().latest == latest
+        fetch.assert_called_once()
+        now = latest.expires_at
+        expired = service.status().latest
+        assert expired and expired.expired and not expired.available and not expired.check_id
+        with pytest.raises(UpdateError, match="Check for a newer signed release"):
+            service.queue(latest.check_id)
+        now -= 1
+        assert service.status().latest == expired
+        fresh = service.check().latest
+        assert fresh and fresh.check_id != latest.check_id and not fresh.expired
+        now -= 1
+        assert service.status().latest != fresh
+        with pytest.raises(UpdateError, match="Check for a newer signed release"):
+            service.queue(fresh.check_id)
+        assert not service.job()
+
+
+def test_failed_recheck_and_failed_launch_both_invalidate_old_offers(tmp_path: Path) -> None:
+    config, source = installation(tmp_path)
+    (config.state_dir / "job.json").unlink()
+    now = 1000.0
+
+    def start() -> None:
+        raise UpdateError("test launch failed")
+
+    with (
+        patch.object(UpdateConfig, "load", return_value=config),
+        patch("app.updates.GitHubReleaseClient") as github,
+        patch("app.updates.VERSION", "0.3.0"),
+    ):
+        service = UpdateService(True, tmp_path / "none", clock=lambda: now, runner=start)
+        fetch = github.return_value.release
+        fetch.side_effect = [source.release(), UpdateError("test unavailable"), source.release()]
+        latest = service.check().latest
+        assert latest
+        now += 60
+        with pytest.raises(UpdateError, match="test unavailable"):
+            service.check()
+        assert service.status().latest is None
+        with pytest.raises(UpdateError, match="Check for a newer signed release"):
+            service.queue(latest.check_id)
+        fresh = service.check().latest
+        assert fresh and fresh.check_id != latest.check_id
+        with pytest.raises(UpdateError, match="test launch failed"):
+            service.queue(fresh.check_id)
+        status = service.status()
+        assert status.latest is None and status.job and status.job.phase == "failed"
+        with pytest.raises(UpdateError, match="Check for a newer signed release"):
+            service.queue(fresh.check_id)
+
+
+def test_release_metadata_tracks_running_version_only(tmp_path: Path) -> None:
+    metadata = tmp_path / "release.json"
+    assert not installed_commit(tmp_path)
+    metadata.write_text("invalid-json")
+    assert not installed_commit(tmp_path)
+    atomic_json(metadata, {"version": VERSION, "commit": "invalid"})
+    assert not installed_commit(tmp_path)
+    atomic_json(metadata, {"version": "0.0.1", "commit": COMMIT})
+    assert not installed_commit(tmp_path)
+    atomic_json(metadata, {"version": VERSION, "commit": COMMIT})
+    assert installed_commit(tmp_path) == COMMIT
+
+
+def test_web_update_from_0_11_2_restarts_and_rechecks_current_release(tmp_path: Path) -> None:
+    config, source = installation(tmp_path)
+    (config.state_dir / "job.json").unlink()
+    atomic_json(config.install_dir / "release.json", {"version": "0.11.2", "commit": "b" * 40})
+    source.manifest, source.raw, source.archive = release(VERSION)
+    control = Control(config)
+    database = config.data_dir / "linux.sqlite3"
+    before = database_snapshot(database)
+    with (
+        patch.object(UpdateConfig, "load", return_value=config),
+        patch("app.updates.GitHubReleaseClient", return_value=source),
+        patch("app.updates.load_acceptance") as consent,
+        patch("app.updates.VERSION", "0.11.2"),
+    ):
+        service = UpdateService(True, tmp_path / "none", runner=lambda: None)
+        checked = service.check()
+        assert checked.current_version == "0.11.2"
+        assert checked.latest and checked.latest.available and checked.latest.version == VERSION
+        job = service.queue(checked.latest.check_id)
+        consent.assert_called_once()
+        assert job.version == VERSION and service.status().latest is None
+        with pytest.raises(UpdateError, match="already in progress"):
+            service.check()
+    worker = UpdateWorker(config, control, client=source, installer=lambda path, manifest: None)
+    worker.run()
+    assert control.calls == ["stop", f"start:{VERSION}", f"health:{VERSION}"]
+    assert database_snapshot(database) == before
+    assert installed_commit(config.install_dir) == COMMIT
+    with (
+        patch.object(UpdateConfig, "load", return_value=config),
+        patch("app.updates.GitHubReleaseClient", return_value=source),
+    ):
+        restarted = UpdateService(True, tmp_path / "none")
+        status = restarted.status()
+        assert status.current_version == VERSION and status.latest is None
+        assert status.job and status.job.phase == "succeeded"
+        checked_again = restarted.check()
+        assert checked_again.latest and not checked_again.latest.available
+        with pytest.raises(UpdateError, match="Check for a newer signed release"):
+            restarted.queue(checked_again.latest.check_id)
 
 
 def test_update_api_roles_reauthentication_and_maintenance_lock(tmp_path: Path) -> None:
@@ -594,6 +774,7 @@ def test_update_api_roles_reauthentication_and_maintenance_lock(tmp_path: Path) 
     (config.state_dir / "job.json").unlink()
     updates = app.state.updates
     updates.config = config
+    updates.error = ""
     updates.runner = lambda: None
     updates.manifest, updates.raw_manifest = source.manifest, source.raw
     updates.latest = ReleaseOffer(

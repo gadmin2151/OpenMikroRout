@@ -36,6 +36,8 @@ API_ROOT = "https://api.github.com/repos/" + REPOSITORY
 MANIFEST_ASSET = "openmikrorout-manifest.json"
 SIGNATURE_ASSET = "openmikrorout-manifest.sig"
 MAX_ARCHIVE = 32 * 1024 * 1024
+CHECK_CACHE_SECONDS = 60
+OFFER_TTL_SECONDS = 600
 ACTIVE_PHASES = {
     "queued",
     "downloading",
@@ -93,6 +95,8 @@ class ReleaseOffer(BaseModel):
     available: bool
     check_id: str
     checked_at: float
+    expires_at: float = Field(default_factory=lambda data: data["checked_at"] + OFFER_TTL_SECONDS)
+    expired: bool = False
 
 
 class UpdateJob(BaseModel):
@@ -161,6 +165,18 @@ def private_json(path: Path, limit: int = 65536) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise UpdateError("Invalid update state")
     return value
+
+
+def installed_commit(root: Path) -> str:
+    """Only attribute a commit to the running build if its package metadata matches."""
+    try:
+        release = private_json(root / "release.json")
+    except (OSError, ValueError, RecursionError, UpdateError):
+        return ""
+    commit = release.get("commit")
+    if release.get("version") != VERSION or not isinstance(commit, str):
+        return ""
+    return commit if re.fullmatch(r"[a-f0-9]{40}", commit) else ""
 
 
 @dataclass(frozen=True)
@@ -351,7 +367,9 @@ class UpdateService:
         runner: Callable[[], None] | None = None,
     ) -> None:
         self.clock, self.runner = clock, runner or self._launch
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.checking = False
+        self.current_commit = installed_commit(Path(__file__).resolve().parents[1])
         self.config: UpdateConfig | None = None
         self.error = ""
         self.latest: ReleaseOffer | None = None
@@ -403,49 +421,83 @@ class UpdateService:
             # Fail closed when the maintenance lock cannot be read.
             return True
 
+    def _clear_offer(self) -> None:
+        self.latest = None
+        self.manifest = None
+        self.raw_manifest = None
+
+    def _offer(self, now: float) -> ReleaseOffer | None:
+        latest = self.latest
+        if latest and not latest.expired and not latest.checked_at <= now < latest.expires_at:
+            # Also invalidate on a backwards clock jump. Never revive this check_id.
+            self._clear_offer()
+            self.latest = latest.model_copy(
+                update={"expired": True, "available": False, "check_id": ""}
+            )
+        return self.latest
+
     def status(self) -> UpdateStatus:
+        with self.lock:
+            job = self.job()
+            latest = self._offer(self.clock())
         return UpdateStatus(
-            enabled=self.config is not None,
-            latest=self.latest,
-            job=self.job(),
+            enabled=self.config is not None and not self.error,
+            current_version=VERSION,
+            current_commit=self.current_commit,
+            latest=latest,
+            job=job,
             error=self.error,
             ndpi_license=(
                 acceptance_status()
-                if self.latest and version_tuple(self.latest.version) >= (0, 11, 0)
+                if latest and version_tuple(latest.version) >= (0, 11, 0)
                 else None
             ),
         )
 
     def check(self) -> UpdateStatus:
-        if not self.config:
+        if not self.config or self.error:
             raise UpdateError(self.error)
         with self.lock:
-            if self.latest and self.clock() - self.latest.checked_at < 60:
+            if self.active() or self.checking:
+                raise UpdateError("An update or release check is already in progress", 409)
+            now = self.clock()
+            latest = self._offer(now)
+            if latest and not latest.expired and now - latest.checked_at < CHECK_CACHE_SECONDS:
                 return self.status()
+            # Invalidate the previous offer even if the new check fails. Don't
+            # hold the lock used by the router during GitHub network I/O.
+            self._clear_offer()
+            self.checking = True
+        try:
             manifest, raw, _ = GitHubReleaseClient(self.config.public_key).release()
-            self.manifest, self.raw_manifest = manifest, raw
-            self.latest = ReleaseOffer(
+            latest = ReleaseOffer(
                 version=manifest.version,
                 commit=manifest.commit,
                 available=version_tuple(manifest.version) > version_tuple(VERSION),
                 check_id=secrets.token_hex(16),
                 checked_at=self.clock(),
             )
-            return self.status()
+            with self.lock:
+                self.manifest, self.raw_manifest = manifest, raw
+                self.latest = latest
+                return self.status()
+        finally:
+            with self.lock:
+                self.checking = False
 
     def queue(self, check_id: str) -> UpdateJob:
-        if not self.config:
+        if not self.config or self.error:
             raise UpdateError(self.error)
         with self.lock:
             if self.active():
                 raise UpdateError("An update is already in progress", 409)
+            latest = self._offer(self.clock())
             if (
-                not self.latest
+                not latest
+                or not latest.available
                 or not self.raw_manifest
                 or not self.manifest
-                or not hmac.compare_digest(self.latest.check_id, check_id)
-                or self.clock() - self.latest.checked_at > 600
-                or not self.latest.available
+                or not hmac.compare_digest(latest.check_id, check_id)
             ):
                 raise UpdateError("Check for a newer signed release before updating", 409)
             if version_tuple(self.manifest.version) >= (0, 11, 0):
@@ -463,6 +515,8 @@ class UpdateService:
                 message="Обновление поставлено в очередь.",
             )
             atomic_json(self.config.state_dir / "job.json", job.model_dump())
+            # A check authorizes one attempt, including a failed systemd launch.
+            self._clear_offer()
             try:
                 self.runner()
             except UpdateError:

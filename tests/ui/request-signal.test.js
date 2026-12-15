@@ -13,9 +13,10 @@ test("regular API requests respect both the view cancellation and a deadline", (
   const slow = requestSignal("applications/catalog", "json", view.signal);
   const cancelled = requestSignal("state", "json", view.signal);
   const independent = requestSignal("apply", "json");
+  requestSignal("updates/check", "json");
   assert.deepEqual(
     timeout.mock.calls.map((call) => call.arguments[0]),
-    [20000, 20000, 45000],
+    [20000, 20000, 45000, 45000],
   );
   view.abort();
   assert.equal(cancelled.aborted, true);

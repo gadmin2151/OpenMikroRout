@@ -106,7 +106,7 @@ import {
   refreshUpdates,
   resetUpdates,
   handleUpdatesAction,
-} from "./updates-ui.js?v=2";
+} from "./updates-ui.js?v=3";
 import {
   renderConnections,
   setConnectionSource,
@@ -1567,6 +1567,10 @@ async function handleAction(button) {
     selected.clear();
     render();
     window.scrollTo(0, 0);
+    if (view === "updates") {
+      await run(() => refreshUpdates(routerContext()));
+      return;
+    }
     await refreshProtection(routerContext());
     await refreshDiscovery(routerContext());
     if (applicationViews[view])
@@ -1585,7 +1589,6 @@ async function handleAction(button) {
         "dhcp_servers",
         "users",
         "connections",
-        "updates",
       ].includes(view)
     )
       await run(() => refresh(true));

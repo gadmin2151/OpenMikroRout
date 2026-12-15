@@ -17,6 +17,15 @@ if systemctl is-active --quiet openmikrorout-update.service; then
   echo "An update is already running." >&2
   exit 1
 fi
+# Check the existing data before writing maintenance files or stopping the panel.
+(cd "$source_dir" && /opt/openmikrorout/.venv/bin/python -B - <<'PYTHON'
+from pathlib import Path
+from app.update_worker import router_ready
+
+if not router_ready(Path("/var/lib/openmikrorout")):
+    raise SystemExit("Confirm the router configuration and resolve recovery errors before bootstrap")
+PYTHON
+)
 bootstrap_backup="/var/backups/openmikrorout/bootstrap-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 install -d -m 700 "$bootstrap_backup"
 cp -p /etc/openmikrorout.env "$bootstrap_backup/environment.before"
@@ -52,11 +61,12 @@ recover_bootstrap() {
       fi
     done
     systemctl daemon-reload
-    systemctl start openmikrorout
+    systemctl "$recovery_action" openmikrorout
     echo "Bootstrap failed; previous service configuration restored. Backup: $bootstrap_backup" >&2
   fi
   exit "$result"
 }
+recovery_action=start
 trap recover_bootstrap EXIT
 test -f "$source_dir/deploy/update-signing.pub"
 if [ -e /etc/openmikrorout-update.pub ]; then
@@ -116,5 +126,16 @@ systemd-analyze verify /etc/systemd/system/openmikrorout.service /etc/systemd/sy
 systemctl daemon-reload
 systemctl enable openmikrorout openmikrorout-update-recover
 systemctl start openmikrorout-update-recover
-systemctl start openmikrorout
+# An existing symlink installation may already be running with the old environment.
+recovery_action=restart
+systemctl restart openmikrorout
+"$maintenance/.venv/bin/python" - <<'PYTHON'
+from pathlib import Path
+from app.update_worker import SystemdControl, installed_version
+from app.updates import UpdateConfig
+
+config = UpdateConfig.load(Path("/etc/openmikrorout-update.json"))
+if not SystemdControl(config).healthy(installed_version(config.install_dir)):
+    raise SystemExit("OpenMikroRout failed its startup check")
+PYTHON
 echo "Signed updater installed. The application release has not yet been replaced."

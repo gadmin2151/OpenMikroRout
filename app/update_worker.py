@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -235,6 +236,8 @@ class SystemdControl:
             try:
                 with urllib.request.urlopen(self.config.health_url, timeout=2) as response:
                     body = json.loads(response.read(4096))
+                if not isinstance(body, dict):
+                    raise ValueError("Unexpected application health response")
                 correct_version = body.get("version") == expected or (
                     expected == "0.2.0" and "version" not in body
                 )
@@ -245,7 +248,7 @@ class SystemdControl:
                     and router_ready(self.config.data_dir)
                 ):
                     return True
-            except (OSError, ValueError, urllib.error.URLError):
+            except (OSError, ValueError, RecursionError, urllib.error.URLError):
                 pass
             time.sleep(0.5)
         return False
@@ -476,17 +479,18 @@ class UpdateWorker:
             raise UpdateError("Update archive checksum verification failed")
         if shutil.disk_usage(self.config.releases_dir).free < MAX_EXTRACTED * 4:
             raise UpdateError("Not enough free space to stage and recover the release")
-        package = self.config.state_dir / (job.id + ".tar.gz")
-        descriptor = os.open(package, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(archive)
-        del archive
         target = self.config.releases_dir / (
             "v" + manifest.version + "-" + manifest.commit[:12] + "-" + job.id[:8]
         )
         target.mkdir(mode=0o755)
         self._phase(job, "validating", "Проверяем состав и целостность пакета.")
-        extract_package(package, target)
+        # Finish temporary file cleanup before touching the running service. A
+        # cleanup error must never turn a committed cutover into a failed job.
+        with tempfile.NamedTemporaryFile(dir=self.config.state_dir, suffix=".tar.gz") as package:
+            package.write(archive)
+            package.flush()
+            del archive
+            extract_package(Path(package.name), target)
         metadata = private_json(target / "release.json")
         if metadata != {"version": manifest.version, "commit": manifest.commit}:
             raise UpdateError("Build metadata does not match the signed manifest")
@@ -528,7 +532,6 @@ class UpdateWorker:
         atomic_json(self.journal, journal)
         self._phase(job, "succeeded", "Обновление установлено и проверено.")
         self.journal.unlink()
-        package.unlink(missing_ok=True)
 
 
 def main() -> None:

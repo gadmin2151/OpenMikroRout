@@ -2,6 +2,8 @@
 export function requestSignal(path, responseType, signal) {
   // Continuous diagnostics are stopped by the operator or the stream owner.
   if (responseType === "stream" && signal) return signal;
-  const deadline = AbortSignal.timeout(path === "apply" ? 45000 : 20000);
+  const deadline = AbortSignal.timeout(
+    path === "apply" || path === "updates/check" ? 45000 : 20000,
+  );
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }

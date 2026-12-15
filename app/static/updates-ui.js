@@ -8,7 +8,10 @@ import {
 
 let status = null,
   error = "",
-  request = null;
+  request = null,
+  checkError = "",
+  checking = false,
+  confirmedCheck = null;
 const activePhases = new Set([
   "queued",
   "downloading",
@@ -46,6 +49,7 @@ export function createUpdateReloadWatcher({
   cancel = clearTimeout,
   now = Date.now,
   onStopped = () => {},
+  onPhase = () => {},
 } = {}) {
   let pending = null,
     timer = null,
@@ -60,6 +64,8 @@ export function createUpdateReloadWatcher({
       const health = await fetchHealth();
       if (pending !== installation) return;
       if (health?.update?.version === installation.version) {
+        if (activePhases.has(health.update.phase))
+          onPhase(installation.version, health.update.phase);
         if (health.update.phase === "failed") {
           stop();
           onStopped(
@@ -110,13 +116,31 @@ export function createUpdateReloadWatcher({
 }
 
 let notifyUpdate = () => {};
+let renderProgress = null;
 const updateReload = createUpdateReloadWatcher({
   onStopped: (message) => notifyUpdate(message, true),
+  onPhase: (version, phase) => {
+    if (
+      status?.job?.version !== version ||
+      !activePhases.has(status.job.phase) ||
+      status.job.phase === phase
+    )
+      return;
+    status.job.phase = phase;
+    renderProgress?.();
+  },
 });
 
 function watchUpdate(job, ctx) {
-  if (!activePhases.has(job?.phase)) return;
+  if (!activePhases.has(job?.phase)) {
+    renderProgress = null;
+    return;
+  }
   notifyUpdate = ctx.toast;
+  const { isCurrentView, dialog, render } = ctx;
+  renderProgress = () => {
+    if (isCurrentView("updates") && !dialog.open) render();
+  };
   updateReload.watch(job.version);
 }
 
@@ -126,6 +150,10 @@ export function resetUpdates() {
   status = null;
   error = "";
   request = null;
+  renderProgress = null;
+  confirmedCheck = null;
+  checkError = "";
+  checking = false;
 }
 
 function licenseBlocked() {
@@ -162,33 +190,119 @@ function licenseMarkup(ctx) {
   return html`<section class="security-card update-license ${licenseBlocked() ? "update-license-required" : ""}" aria-label="Условия nDPI"><div><h3>Лицензия nDPI ${ctx.e(license.version || "")}</h3><p>Ядро nDPI распространяется по LGPLv3. Дополнительные компоненты ntop бесплатны только при отсутствии прямого и косвенного дохода от их использования. Для использования с доходом требуется коммерческое соглашение с ntop.</p><p>Принятие условий не предоставляет коммерческую лицензию ntop. Профиль LGPL-only исключает дополнительные компоненты и уменьшает покрытие.</p>${license.accepted === true ? html`<p class="update-license-profile"><strong>Принятый профиль:</strong> ${ctx.e(profile)}</p>` : licenseBlocked() ? html`<p role="alert"><strong>Для установки требуется явное принятие условий администратором сервера.</strong></p><p>Выполните в каталоге OpenMikroRout на сервере:</p><pre><code>sudo ./deploy/accept-ndpi-license.sh</code></pre><p>Отказ отменяет установку и сохраняет существующую систему. Веб-панель не записывает согласие в /etc.</p>` : ""}${terms ? html`<a href="${ctx.e(terms)}" target="_blank" rel="noopener noreferrer">Прочитать условия nDPI</a>` : ""}${license.notice ? html`<details><summary>Оригинальное уведомление поставщика</summary><p>${ctx.e(license.notice)}</p></details>` : ""}</div></section>`;
 }
 
+const releaseRoot = "https://github.com/gadmin2151/OpenMikroRout/releases";
+const steps = [
+  "downloading",
+  "validating",
+  "installing",
+  "backup",
+  "restarting",
+];
+
+function installationBlock(ctx) {
+  if (ctx.state.runtime_error)
+    return t("Сначала устраните ошибку восстановления конфигурации.");
+  if (ctx.state.dirty || ctx.state.pending)
+    return t("Сначала примените или отмените сетевой черновик.");
+  if (licenseBlocked())
+    return t(
+      "Примите условия nDPI на сервере: sudo ./deploy/accept-ndpi-license.sh",
+    );
+  return "";
+}
+
+function updateHeadline(latest, job) {
+  if (checking) return t("Проверяем GitHub…");
+  if (activePhases.has(job?.phase)) return t(phases[job.phase]);
+  if (error || checkError) return t("Проверка не удалась");
+  if (!status) return t("Загрузка состояния…");
+  if (!status.enabled) return t("Обновление через панель недоступно");
+  if (latest?.expired)
+    return t("Срок проверки истёк. Проверьте обновления снова.");
+  if (!latest) return t("Проверьте наличие новой версии");
+  if (latest.available) return t("Доступно обновление");
+  return latest.version === status.current_version
+    ? t("Установлена актуальная версия")
+    : t("Установлена более новая версия");
+}
+
+function jobMarkup(ctx, job) {
+  if (!job) return "";
+  const active = activePhases.has(job.phase);
+  const index = steps.indexOf(job.phase);
+  const e = ctx.e;
+  return html`<section class="update-job" aria-label="Ход установки">
+    <strong>${e(t(active ? "Установка" : "Последняя установка"))} · ${e(job.version)}</strong>
+    ${active && job.phase !== "recovering" ? html`<ol>${steps.map((phase, i) => html`<li class="${i < index ? "done" : ""}" ${i === index ? 'aria-current="step"' : ""}>${e(t(phases[phase]))}</li>`).join("")}</ol>` : ""}
+    ${!active ? html`<span class="${job.phase === "failed" ? "update-error" : ""}">${e(t(phases[job.phase] || job.phase))} · ${e(new Date(job.updated_at * 1000).toLocaleString(locale()))}</span>` : ""}
+    ${job.phase === "failed" && job.message ? html`<p>${e(t(job.message))}</p>` : ""}
+    ${job.error ? html`<p class="update-error" role="alert">${e(t(job.error))}</p>` : ""}
+  </section>`;
+}
+
 export function renderUpdates(ctx) {
   if (!ctx.canWrite() || !ctx.currentUser)
     return html`<div class="empty">Обновления доступны пользователям full после входа.</div>`;
   const e = ctx.e;
-  const latest = status?.latest;
   const job = status?.job;
   const active = activePhases.has(job?.phase);
-  const blocked = ctx.busy || ctx.offline || active;
-  return html`<div class="feature-page"><div class="feature-heading"><div><h2>Обновление OpenMikroRout</h2><p>Установленная версия <strong>${e(status?.current_version || ctx.state.version)}</strong></p></div>${ctx.icon("download")}</div><div class="update-source"><span>Источник</span><a href="https://github.com/gadmin2151/OpenMikroRout" target="_blank" rel="noopener noreferrer">gadmin2151/OpenMikroRout</a><span>Проверка подписи Ed25519 и SHA-256</span></div>${error ? html`<div class="connection-error" role="alert">${e(error)}</div>` : ""}${status?.error ? html`<p class="feature-note">${e(status.error)}</p>` : ""}${licenseMarkup(ctx)}<div class="security-card"><div><h3>${latest ? (latest.available ? html`Доступна версия ${e(latest.version)}` : t("Установлена актуальная версия")) : t("Проверка новой версии")}</h3><p>${latest ? `GitHub: ${e(latest.version)} · commit ${e(latest.commit.slice(0, 12))}` : t("Проверяется последний стабильный подписанный выпуск вашего репозитория.")}</p></div><div class="update-buttons"><button data-action="updates-check" ${blocked || !status?.enabled ? "disabled" : ""}>${ctx.icon("refresh")}Проверить GitHub</button>${latest?.available ? html`<button class="primary" data-action="updates-open" ${blocked || ctx.state.dirty || ctx.state.pending || licenseBlocked() ? "disabled" : ""}>${ctx.icon("download")}Установить ${e(latest.version)}</button>` : ""}</div></div>${job ? html`<div class="update-job" role="status"><strong>${e(t(phases[job.phase] || job.phase))} · ${e(job.version)}</strong><p>${e(job.message)}</p>${job.error ? html`<p class="update-error">${e(job.error)}</p>` : ""}<small>${e(new Date(job.updated_at * 1000).toLocaleString(locale()))}</small></div>` : ""}<p class="feature-note">Сначала примените или отмените сетевой черновик. Обновление сохраняет конфигурацию, пользователей и ключи 2FA, готовит отдельную версию и проверяет запуск. При ошибке возвращается предыдущая версия. После перезапуска панели потребуется снова войти.</p></div>`;
+  const latest = active || checking ? null : status?.latest;
+  const blocked =
+    ctx.busy || ctx.offline || checking || active || !status?.enabled;
+  const reason = latest?.available ? installationBlock(ctx) : "";
+  const installable =
+    latest?.available && !latest.expired && !error && !checkError && !reason;
+  const license = licenseMarkup(ctx);
+  const checked = latest?.checked_at
+    ? new Date(latest.checked_at * 1000).toLocaleString(locale())
+    : "—";
+  const release = active ? job.version : latest?.version;
+  return html`<div class="feature-page updates-page">
+    <section class="update-panel" aria-label="Обновление OpenMikroRout">
+      <div class="update-heading">
+        <h2 role="status">${e(updateHeadline(latest, job))}</h2>
+        <span>Стабильный канал</span>
+      </div>
+      <dl class="update-versions">
+        <div><dt>Установленная версия</dt><dd>${e(status?.current_version || ctx.state.version)} ${status?.current_commit ? html`<small>${e(status.current_commit.slice(0, 12))}</small>` : ""}</dd></div>
+        <div><dt>${active ? t("Целевая версия") : t("Последний выпуск")}</dt><dd>${e(release || "—")} ${release && /^\d+\.\d+\.\d+$/.test(release) ? html`<a href="${releaseRoot}/tag/v${e(release)}" target="_blank" rel="noopener noreferrer">Что нового</a>` : ""}</dd></div>
+        <div><dt>Последняя проверка</dt><dd>${e(checked)}</dd></div>
+      </dl>
+      <div class="update-buttons">
+        <button class="${installable ? "" : "primary"}" data-action="updates-check" ${blocked ? "disabled" : ""}>${ctx.icon("refresh")}${checking ? t("Проверяем GitHub…") : t("Проверить обновления")}</button>
+        <button class="${installable ? "primary" : ""}" data-action="updates-open" ${blocked || !installable ? "disabled" : ""}>${ctx.icon("download")}Установить и перезапустить сервис</button>
+      </div>
+      ${error || checkError || status?.error ? html`<p class="update-error" role="alert">${e(error || checkError || t(status.error))}</p>` : ""}
+      ${reason ? html`<p class="update-reason">${e(reason)}</p>` : ""}
+    </section>
+    ${jobMarkup(ctx, job)}
+    <p class="feature-note">Сервис сохранит резервную копию и перезапустится. Если новая версия не запустится, вернётся прежняя. После обновления войдите снова.</p>
+    <div class="update-source">${ctx.icon("lock")}<span>Проверка подписи Ed25519 и SHA-256</span><a href="${releaseRoot}" target="_blank" rel="noopener noreferrer">gadmin2151/OpenMikroRout</a></div>
+    ${license && status.ndpi_license.accepted === true ? html`<details><summary>Условия nDPI</summary>${license}</details>` : license}
+  </div>`;
 }
 
 export async function refreshUpdates(ctx) {
-  if (request || !ctx.isCurrentView("updates")) return request;
+  if (checking || request || !ctx.isCurrentView("updates")) return request;
   const generation = ctx.generation;
   const operation = (async () => {
     try {
-      const result = await ctx.api("updates");
-      if (generation !== ctx.getGeneration()) return;
+      const result = await Promise.resolve().then(() => ctx.api("updates"));
+      if (generation !== ctx.getGeneration() || operation !== request) return;
       const changed =
         JSON.stringify(status) !== JSON.stringify(result) || error;
       status = result;
       error = "";
+      if (result.latest || activePhases.has(result.job?.phase)) checkError = "";
       watchUpdate(result.job, ctx);
       if (changed && ctx.isCurrentView("updates") && !ctx.dialog.open)
         ctx.render();
     } catch (failure) {
-      if (generation === ctx.getGeneration() && ctx.isCurrentView("updates")) {
+      if (
+        generation === ctx.getGeneration() &&
+        operation === request &&
+        ctx.isCurrentView("updates")
+      ) {
         error = failure.message;
         if (!ctx.dialog.open) ctx.render();
       }
@@ -209,6 +323,13 @@ export async function handleUpdatesAction(button, ctx) {
   const current = () => ctx.generation === ctx.getGeneration();
   await ctx.run(async () => {
     if (action === "updates-check") {
+      if (checking || activePhases.has(status?.job?.phase)) return;
+      request = null;
+      checking = true;
+      error = "";
+      checkError = "";
+      confirmedCheck = null;
+      if (status && ctx.isCurrentView("updates")) ctx.render();
       try {
         const result = await ctx.api("updates/check", { method: "POST" });
         if (!current()) return;
@@ -216,39 +337,49 @@ export async function handleUpdatesAction(button, ctx) {
         error = "";
       } catch (failure) {
         if (!current()) return;
-        error = failure.message;
+        if (status) status.latest = null;
+        checkError = failure.message;
+      } finally {
+        if (current()) checking = false;
       }
-      ctx.render();
+      if (ctx.isCurrentView("updates")) ctx.render();
       return;
     }
-    if (licenseBlocked())
-      throw new Error(
-        t(
-          "Примите условия nDPI на сервере: sudo ./deploy/accept-ndpi-license.sh",
-        ),
-      );
-    if (!status?.latest?.available || activePhases.has(status.job?.phase))
+    const reason = installationBlock(ctx);
+    if (reason) throw new Error(reason);
+    if (
+      !status?.enabled ||
+      !status.latest?.available ||
+      status.latest.expired ||
+      checking ||
+      error ||
+      checkError ||
+      ctx.offline ||
+      activePhases.has(status.job?.phase)
+    )
       throw new Error(t("Сначала проверьте доступную версию."));
-    if (ctx.state.dirty || ctx.state.pending)
-      throw new Error(t("Сначала примените или отмените сетевой черновик."));
     if (action === "updates-open") {
+      confirmedCheck = status.latest.check_id;
       ctx.dialogFrame(
-        html`Установить OpenMikroRout ${status.latest.version}?`,
+        html`Установить OpenMikroRout ${ctx.e(status.latest.version)}?`,
         t("Подтвердите свои учётные данные."),
         proofForm(
           ctx,
           "update-proof-form",
           t(
-            "Панель ненадолго перезапустится. Конфигурация будет сохранена; при ошибке запуска выполнится откат.",
+            "OpenMikroRout перезапустится без перезагрузки сервера. Настройки и учётные записи сохранятся. После установки войдите снова.",
           ),
         ),
-        html`<button data-action="close">Отмена</button><button class="primary" data-action="updates-apply">Обновить сервис</button>`,
+        html`<button data-action="close">Отмена</button><button class="primary" data-action="updates-apply">Установить и перезапустить сервис</button>`,
       );
       return;
     }
+    if (!confirmedCheck || confirmedCheck !== status.latest.check_id)
+      throw new Error(t("Выпуск изменился. Проверьте обновления снова."));
     const body = proof(ctx, "update-proof-form");
     if (!body) return;
-    body.check_id = status.latest.check_id;
+    body.check_id = confirmedCheck;
+    request = null;
     const job = await ctx.api("updates/apply", {
       method: "POST",
       body: JSON.stringify(body),
@@ -258,6 +389,8 @@ export async function handleUpdatesAction(button, ctx) {
       clearProof(ctx);
       ctx.dialog.close();
     }
+    confirmedCheck = null;
+    status.latest = null;
     status.job = job;
     watchUpdate(job, ctx);
     ctx.render();
